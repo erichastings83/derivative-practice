@@ -57,6 +57,12 @@ const RULE_LABELS = {
     chain: 'Chain Rule',
     combined: 'Combined Rules'
 };
+const TIME_ATTACK_BONUS = {
+    'easy': 30,
+    'medium': 45,
+    'hard': 60,
+    'very hard': 75
+};
 
 function getXpForLevel(lvl) {
     return lvl * 100;
@@ -2451,9 +2457,11 @@ function handleSubmit() {
             setTimeout(() => document.body.classList.remove('flash-gold'), 600);
         }
         
+        let timeBonusMsg = '';
         if (state.mode === 'timeAttack') {
-            let bonus = Math.max(5, 15 - Math.floor(state.streak / 2));
+            const bonus = TIME_ATTACK_BONUS[state.difficulty] || 45;
             state.timeLeft += bonus;
+            timeBonusMsg = ` • ⏱️ +${bonus}s`;
         }
         
         saveStats();
@@ -2482,6 +2490,7 @@ function handleSubmit() {
                 </div>
                 <div class="feedback-details">
                     <span class="feedback-points">+${points} points</span>
+                    ${timeBonusMsg ? `<span class="feedback-time-bonus">${timeBonusMsg}</span>` : ''}
                     ${comboMsg ? `<span class="feedback-combo">${comboMsg}</span>` : ''}
                     ${levelUpMsg ? `<span class="feedback-levelup">${levelUpMsg}</span>` : ''}
                 </div>
