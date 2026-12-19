@@ -31,6 +31,8 @@ const state = {
     timeAttackReady: false,
     roundMaxStreak: 0,
     missedProblems: [],
+    recentExprs: [],
+    recentShapes: [],
     timeLeft: 0,
     practiceTimeLimit: 0,
     practiceTimeLimitMins: 0,
@@ -2493,12 +2495,30 @@ window.stopTimer = function() {
     render();
 };
 
+function getDerivativeShape(prob) {
+    if (!prob) return '';
+    const e = (prob.expr || '').replace(/\d+/g, '#').replace(/[xtu]/g, 'v');
+    return `${prob.rule}:${e}`;
+}
+
 function nextProblem() {
     let newProb = generateProblem();
-    let maxRetries = 10;
-    while (state.problem && newProb && newProb.expr === state.problem.expr && maxRetries > 0) {
+    let maxRetries = 12;
+    while (newProb && maxRetries > 0 && (
+        state.recentExprs.includes(newProb.expr) ||
+        (maxRetries > 3 && state.recentShapes.includes(getDerivativeShape(newProb)))
+    )) {
         newProb = generateProblem();
         maxRetries--;
+    }
+    if (newProb) {
+        state.recentExprs.push(newProb.expr);
+        if (state.recentExprs.length > 10) state.recentExprs.shift();
+        const sh = getDerivativeShape(newProb);
+        if (sh) {
+            state.recentShapes.push(sh);
+            if (state.recentShapes.length > 4) state.recentShapes.shift();
+        }
     }
     state.problem = newProb;
     state.feedbackText = '';
