@@ -28,9 +28,15 @@ const state = {
     lives: 3,
     gameOver: false,
     timeUp: false,
+    timeAttackReady: false,
+    roundMaxStreak: 0,
+    missedProblems: [],
     timeLeft: 0,
     practiceTimeLimit: 0,
+    practiceTimeLimitMins: 0,
     timerActive: false,
+    timerError: '',
+    ruleError: '',
     problem: null, 
     score: 0,
     streak: 0,
@@ -1868,16 +1874,39 @@ function checkEquivalence(userExprStr, correctExprStr, varName) {
 
 
 
+function renderInlineMath(str) {
+    if (!str) return '';
+    return str.replace(/\$([^\$]+)\$/g, (_, m) => katex.renderToString(m.trim(), { throwOnError: false }));
+}
+
+window.updateLivePreview = function() {
+    const inp = document.getElementById('answer-input');
+    const prev = document.getElementById('live-preview');
+    if (!inp || !prev) return;
+    const raw = inp.value.trim();
+    if (!raw) {
+        prev.innerHTML = '';
+        prev.classList.remove('visible');
+        return;
+    }
+    try {
+        const varName = (state.problem && state.problem.varName) || 'x';
+        const norm = normalizeAnswer(raw, varName);
+        const node = math.parse(norm);
+        const tex = node.toTex({ parenthesis: 'auto' });
+        prev.innerHTML = `<span class="live-preview-label">Parsed as:</span> ${katex.renderToString(tex, { throwOnError: false })}`;
+        prev.classList.add('visible');
+    } catch (e) {
+        prev.innerHTML = `<span class="live-preview-label live-preview-pending">Typing&hellip;</span>`;
+        prev.classList.add('visible');
+    }
+};
+
 // UI Rendering
 function render() {
     const existingInput = document.getElementById('answer-input');
     if (existingInput && !state.waitingForNext && !state.focusPending) {
         state.currentInput = existingInput.value;
-    }
-    
-    let hearts = '';
-    if (state.mode === 'survival') {
-        hearts = '❤️'.repeat(state.lives) + '🖤'.repeat(3 - state.lives);
     }
 
     const xpNeeded = getXpForLevel(state.level);
@@ -1885,37 +1914,141 @@ function render() {
 
     const app = document.getElementById('app');
     app.innerHTML = `
-        <div class="header fade-in" style="margin-top: 1rem;">
-            <h1>Derivative Practice</h1>
-            <p>Master your calculus skills</p>
-        </div>
-        
-        <div class="score-board fade-in">
-            <div>Score: <span class="stats-value">${state.score}</span></div>
-            <div>Streak: <span class="stats-value">${state.streak}</span></div>
-            ${state.mode === 'survival' ? `<div>Lives: <span class="stats-value">${hearts}</span></div>` : ''}
-            ${state.timerActive ? `<div>Time: <span class="stats-value" id="timer-display">${Math.floor(state.timeLeft / 60)}:${(state.timeLeft % 60).toString().padStart(2, '0')}</span></div>` : ''}
-        </div>
-        
-        <div class="stats-board fade-in" style="display: flex; justify-content: center; gap: 2rem; margin-bottom: 1.5rem; color: #94a3b8; font-size: 0.9rem;">
-            <div>High Score: <span style="color: #cbd5e1">${state.highScore}</span></div>
-            ${state.mode === 'timeAttack' ? `<div>Timed Mode Max: <span style="color: #cbd5e1">${state.taHighScore}</span></div>` : ''}
-            <div>Max Streak: <span style="color: #cbd5e1">${state.maxStreak}</span></div>
-        </div>
-        
+        <header class="header header-compact fade-in">
+            <div class="header-title">
+                <h1>Derivative Practice</h1>
+                <p>Master power, product, quotient, chain, and combined rules</p>
+            </div>
+            <div class="header-stats-row">
+                <div class="score-board">
+                    <div>Score: <span class="stats-value">${state.score}</span></div>
+                    <div>Streak: <span class="stats-value">${state.streak}</span></div>
+                    ${state.timerActive ? `<div>Time: <span class="stats-value" id="timer-display" style="color: ${state.timeLeft <= 10 ? '#ef4444' : ''}">${Math.floor(state.timeLeft / 60)}:${(state.timeLeft % 60).toString().padStart(2, '0')}</span></div>` : ''}
+                </div>
+                <div class="stats-board">
+                    <div>Best: <span>${state.highScore}</span></div>
+                    ${state.mode === 'timeAttack' ? `<div>Timed Mode Best: <span>${state.taHighScore}</span></div>` : ''}
+                    <div>Max Streak: <span>${state.maxStreak}</span></div>
+                </div>
+            </div>
+        </header>
+
         ${state.mode === 'career' ? `
         <div class="xp-bar-container">
             <div class="xp-bar-fill" style="width: ${xpPercent}%"></div>
-            <div class="xp-bar-text">Level ${state.level} - ${state.xp}/${xpNeeded} XP</div>
+            <div class="xp-bar-text">Level ${state.level} &mdash; ${state.xp}/${xpNeeded} XP</div>
         </div>
         ` : ''}
 
-        ${state.gameOver ? `
+        <main class="workspace-grid">
+        <aside class="glass-card controls-sidebar">
+            <div class="options-panel sidebar-options">
+                <div class="options-section">
+                    <h3>Mode</h3>
+                    <div class="radio-group">
+                        <label>
+                            <input type="radio" name="mode" value="practice" ${state.mode === 'practice' ? 'checked' : ''} onchange="setMode('practice')">
+                            Practice (Free Play)
+                        </label>
+                        <label>
+                            <input type="radio" name="mode" value="quiz" ${state.mode === 'quiz' ? 'checked' : ''} onchange="setMode('quiz')">
+                            Quiz (Multiple Choice)
+                        </label>
+                        <label>
+                            <input type="radio" name="mode" value="career" ${state.mode === 'career' ? 'checked' : ''} onchange="setMode('career')">
+                            Career (XP &amp; Levels)
+                        </label>
+                        <label>
+                            <input type="radio" name="mode" value="timeAttack" ${state.mode === 'timeAttack' ? 'checked' : ''} onchange="setMode('timeAttack')">
+                            Timed Mode (2m)
+                        </label>
+                        <label>
+                            <input type="radio" name="mode" value="ruleIdentification" ${state.mode === 'ruleIdentification' ? 'checked' : ''} onchange="setMode('ruleIdentification')">
+                            Rule Identification
+                        </label>
+                    </div>
+                </div>
+                <div class="options-section">
+                    <h3>Rules</h3>
+                    <div class="checkbox-group">
+                        ${Object.keys(state.rules).map(rule => {
+                            const reqLvl = RULE_REQS[rule] || 1;
+                            const isLocked = state.mode === 'career' && state.level < reqLvl;
+                            return `
+                            <label class="${isLocked ? 'locked' : ''}" ${isLocked ? 'aria-disabled="true"' : ''}>
+                                <input type="checkbox" id="rule-${rule}" ${state.rules[rule] && !isLocked ? 'checked' : ''} ${isLocked ? 'disabled aria-disabled="true"' : ''} onchange="toggleRule('${rule}')">
+                                ${RULE_LABELS[rule] || rule} ${isLocked ? `<span class="rule-tag">(Lvl ${reqLvl})</span>` : ''}
+                            </label>`;
+                        }).join('')}
+                    </div>
+                    ${state.ruleError ? `<div id="rule-error" class="rule-error" role="alert">${escapeHtml(state.ruleError)}</div>` : ''}
+                </div>
+                <div class="options-section">
+                    <h3>Difficulty</h3>
+                    <div class="radio-group">
+                        ${['easy', 'medium', 'hard', 'very hard'].map(diff => {
+                            const reqLvl = diff === 'medium' ? 3 : (diff === 'hard' ? 5 : (diff === 'very hard' ? 8 : 1));
+                            const isLocked = state.mode === 'career' && state.level < reqLvl;
+                            return `
+                            <label class="${isLocked ? 'locked' : ''}" ${isLocked ? 'aria-disabled="true"' : ''}>
+                                <input type="radio" name="difficulty" value="${diff}" ${state.difficulty === diff ? 'checked' : ''} ${isLocked ? 'disabled aria-disabled="true"' : ''} onchange="setDifficulty('${diff}')">
+                                ${diff.charAt(0).toUpperCase() + diff.slice(1)} ${isLocked ? `<span class="rule-tag">(Lvl ${reqLvl})</span>` : ''}
+                            </label>`;
+                        }).join('')}
+                    </div>
+                </div>
+                ${state.mode === 'practice' ? `
+                <div class="options-section">
+                    <h3>Practice Timer</h3>
+                    <div class="timer-controls">
+                        <input type="number" id="timer-input" min="1" max="60" placeholder="1-60m" value="${state.practiceTimeLimitMins || ''}">
+                        <button class="btn btn-secondary btn-sm" onclick="startTimer()">Start</button>
+                        ${state.timerActive ? `<button class="btn btn-ghost-danger btn-sm" onclick="stopTimer()">Stop</button>` : ''}
+                    </div>
+                    ${state.timerError ? `<div id="timer-error" class="timer-error">${escapeHtml(state.timerError)}</div>` : '<div id="timer-error" class="timer-error"></div>'}
+                </div>
+                ` : ''}
+            </div>
+        </aside>
+
+        <section class="practice-column">
+        ${state.mode === 'timeAttack' && state.timeAttackReady ? `
+        <div class="glass-card fade-in ta-ready-card">
+            <h2>Timed Mode &mdash; 2 Minutes</h2>
+            <p>Choose your rules and difficulty on the left, then click <strong>Start</strong> when ready. Correct answers add bonus time (<strong>+${TIME_ATTACK_BONUS[state.difficulty] || 45}s</strong> on ${state.difficulty.charAt(0).toUpperCase() + state.difficulty.slice(1)}); missed or skipped problems are saved for review when time runs out or you click <strong>End Timed Mode</strong>.</p>
+            <button class="btn btn-primary" id="btn-start-ta" onclick="startTimeAttack()">Start Timed Mode</button>
+        </div>
+        ` : state.gameOver ? `
         <div class="glass-card fade-in" style="text-align: center;">
-            <h2 style="color: #ef4444; font-size: 2.5rem; margin-bottom: 1rem;">${state.timeUp ? "TIME'S UP!" : "GAME OVER"}</h2>
-            <p style="font-size: 1.2rem; margin-bottom: 0.5rem;">Final Score: <strong>${state.score}</strong></p>
-            <p style="font-size: 1.2rem; margin-bottom: 2rem;">Max Streak: <strong>${state.maxStreak}</strong></p>
-            <button class="btn" onclick="restartGame()">Play Again</button>
+            <h2 style="color: ${state.timeUp ? '#ef4444' : '#93c5fd'}; font-size: 2.2rem; margin-bottom: 0.75rem;">${state.timeUp ? "TIME'S UP!" : (state.mode === 'timeAttack' ? "TIMED MODE ENDED" : "GAME OVER")}</h2>
+            <div class="ta-summary-stats">
+                <div><span class="ta-stat-label">Final Score</span><strong>${state.score}</strong></div>
+                <div><span class="ta-stat-label">Round Best Streak</span><strong>${state.roundMaxStreak}</strong></div>
+                <div><span class="ta-stat-label">All-Time Best</span><strong>${state.mode === 'timeAttack' ? state.taHighScore : state.highScore}</strong></div>
+            </div>
+            <button class="btn btn-primary" onclick="restartGame()" style="margin-bottom: 1.5rem;">Play Again</button>
+            ${state.missedProblems.length > 0 ? `
+            <div class="ta-misses">
+                <h3>Review Missed Problems (${state.missedProblems.length})</h3>
+                ${state.missedProblems.map((mp, idx) => `
+                    <div class="ta-miss-item">
+                        <div class="ta-miss-q">${idx + 1}. ${katex.renderToString(mp.tex, { throwOnError: false })}</div>
+                        <div class="ta-miss-a">
+                            <span class="ta-miss-yours">Yours: <code>${escapeHtml(mp.userAnswer)}</code></span>
+                            <span class="ta-miss-correct">Answer: ${katex.renderToString(mp.correctTex, { throwOnError: false })}</span>
+                        </div>
+                        ${mp.steps && mp.steps.length > 0 ? `
+                        <details class="ta-miss-steps">
+                            <summary>Show worked steps</summary>
+                            <div class="ta-miss-steps-body">
+                                ${mp.steps.map(st => `<div class="step-item">${renderInlineMath(st)}</div>`).join('')}
+                            </div>
+                        </details>
+                        ` : ''}
+                    </div>
+                `).join('')}
+            </div>
+            ` : `<p style="color: #86efac;">Perfect round &mdash; no missed problems!</p>`}
         </div>
         ` : `
         <div class="glass-card fade-in">
@@ -1933,7 +2066,7 @@ function render() {
                 ` : ''}
                 <div class="input-group" style="display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap;">
                     ${Object.keys(RULE_LABELS).map(r => `
-                    <button class="btn ${state.selectedRule === r ? 'selected' : ''}" onclick="selectRule('${r}')" style="background: ${state.selectedRule === r ? '#2563eb' : '#1e293b'}; border: 2px solid ${state.selectedRule === r ? '#3b82f6' : '#334155'};" ${state.waitingForNext ? 'disabled' : ''}>${RULE_LABELS[r]}</button>
+                    <button type="button" class="btn ${state.selectedRule === r ? 'selected' : ''}" onclick="selectRule('${r}')" aria-pressed="${state.selectedRule === r ? 'true' : 'false'}" style="background: ${state.selectedRule === r ? '#2563eb' : '#1e293b'}; border: 2px solid ${state.selectedRule === r ? '#3b82f6' : '#334155'};" ${state.waitingForNext ? 'disabled' : ''}>${RULE_LABELS[r]}</button>
                     `).join('')}
                 </div>
                 ` : state.mode === 'quiz' ? `
@@ -1943,7 +2076,7 @@ function render() {
                     <code class="preview-text">${escapeHtml(state.currentInput)}</code>
                 </div>
                 ` : ''}
-                <div class="quiz-options-container">
+                <div class="quiz-options-container" role="radiogroup" aria-label="Answer choices">
                     ${state.problem && state.problem.quizData ? state.problem.quizData.options.map(opt => {
                         let isSelected = state.selectedQuizOption === opt.id;
                         let isCorrect = state.waitingForNext && opt.id === state.problem.quizData.correctOptionId;
@@ -1956,6 +2089,9 @@ function render() {
                         
                         return `
                         <button type="button"
+                                role="radio"
+                                aria-checked="${isSelected ? 'true' : 'false'}"
+                                aria-pressed="${isSelected ? 'true' : 'false'}"
                                 class="quiz-option-card ${statusClass}"
                                 onclick="selectQuizOption('${opt.id}')"
                                 ondblclick="selectQuizOption('${opt.id}'); handleSubmit();"
@@ -1981,7 +2117,7 @@ function render() {
                     ` : ''}
                     <input type="text"
                            id="answer-input"
-                           placeholder="Type derivative (e.g. 2*x + 3)"
+                           placeholder="Type derivative (e.g. 6x^2 + cos(x))"
                            autocomplete="off"
                            autocapitalize="off"
                            autocorrect="off"
@@ -1989,123 +2125,60 @@ function render() {
                            value="${escapeHtml(state.currentInput || '')}"
                            ${state.waitingForNext ? 'readonly tabindex="-1"' : ''}
                            class="${state.waitingForNext ? 'input-success' : (state.feedbackClass === 'incorrect' ? 'input-error' : '')}" />
+                    <div id="live-preview" class="live-preview" aria-live="polite"></div>
+                    <details class="type-help">
+                        <summary>How to type answers</summary>
+                        <div class="type-help-grid">
+                            <span><code>x^3</code> &rarr; power</span>
+                            <span><code>sqrt(x)</code> &rarr; square root</span>
+                            <span><code>e^(2x)</code> &rarr; exponential</span>
+                            <span><code>ln(x)</code> &rarr; natural log</span>
+                            <span><code>sin(x)</code>, <code>cos(x)</code> &rarr; trig</span>
+                            <span><code>sec(x)^2</code> &rarr; secant squared</span>
+                            <span><code>(3/4)*x^2</code> &rarr; fraction</span>
+                            <span><code>pi</code>, <code>e</code> &rarr; constants</span>
+                        </div>
+                    </details>
                 </div>
                 `}
                 
                 <div class="actions">
                     ${!state.waitingForNext ? `
-                    <button class="btn" id="submit-btn">Check Answer</button>
+                    <button class="btn btn-primary" id="submit-btn">Check Answer</button>
                     ${state.mode === 'practice' || state.mode === 'career' || state.mode === 'quiz' ? `
-                    <button class="btn" id="skip-btn" style="background: #64748b; margin-left: 0.5rem;">Skip Problem</button>
-                    <button class="btn" id="hint-btn" style="background: #eab308; margin-left: 0.5rem;" onclick="showHint()">Hint</button>
-                    <button class="btn" id="solution-btn" style="background: #ef4444; margin-left: 0.5rem;" onclick="showSolution()">Show Solution</button>
-                    ` : ''}
-                    ` : ''}
-                    <button class="btn btn-next" id="next-btn" style="display: ${state.waitingForNext ? 'inline-flex' : 'none'}; margin-left: 0.5rem;">
-                        Next Problem → <span class="key-hint">[Enter]</span>
+                    <button class="btn btn-secondary" id="skip-btn">Skip</button>
+                    <button class="btn btn-ghost-warn" id="hint-btn" onclick="showHint()">Hint</button>
+                    <button class="btn btn-ghost-danger" id="solution-btn" onclick="showSolution()">Show Solution</button>
+                    ` : `
+                    <button class="btn btn-secondary" id="skip-btn">Skip</button>
+                    ${state.mode === 'timeAttack' ? `<button class="btn btn-ghost-danger" id="end-ta-btn" onclick="endTimedMode()">End Timed Mode</button>` : ''}
+                    `}
+                    ` : `
+                    <button class="btn btn-primary btn-next" id="next-btn">
+                        Next Problem &rarr; <span class="key-hint">[Enter]</span>
                     </button>
+                    `}
                 </div>
                 
                 <div id="feedback-msg" class="feedback ${state.feedbackClass}" aria-live="polite" role="status">${state.feedbackText}</div>
 
                 <div id="steps-container" class="steps-container" style="display: ${state.stepsRevealed > 0 ? 'block' : 'none'};">
-                    <h3 style="margin-bottom: 1rem; color: #cbd5e1; text-align: left;">Step-by-Step Guidance:</h3>
-                    <ul class="steps-list" style="text-align: left; list-style-position: inside; color: #f8fafc;">
-                        ${state.problem ? state.problem.steps.slice(0, state.stepsRevealed).map((step, idx) => {
-                            const htmlStep = step.replace(/\$(.*?)\$/g, (match, math) => {
-                                return katex.renderToString(math.trim(), { throwOnError: false });
-                            });
-                            return `<li class="step-item fade-in" style="margin-bottom: 0.8rem; line-height: 1.5;">${htmlStep}</li>`;
-                        }).join('') : ''}
+                    <h3>Step-by-Step Guidance:</h3>
+                    <ul class="steps-list">
+                        ${state.problem ? state.problem.steps.slice(0, state.stepsRevealed).map((step) => `
+                            <li class="step-item fade-in">${renderInlineMath(step)}</li>
+                        `).join('') : ''}
                     </ul>
                 </div>
             </div>
         </div>
         `}
-
-        <div class="glass-card fade-in">
-            <div class="options-panel">
-                <div class="options-section">
-                    <h3>Game Mode</h3>
-                    <div class="radio-group">
-                        <label>
-                            <input type="radio" name="mode" value="practice" ${state.mode === 'practice' ? 'checked' : ''} onchange="setMode('practice')">
-                            Practice (Free Play, Unlocked)
-                        </label>
-                        <label>
-                            <input type="radio" name="mode" value="quiz" ${state.mode === 'quiz' ? 'checked' : ''} onchange="setMode('quiz')">
-                            Quiz (Multiple Choice)
-                        </label>
-                        <label>
-                            <input type="radio" name="mode" value="career" ${state.mode === 'career' ? 'checked' : ''} onchange="setMode('career')">
-                            Career (Level Up to Unlock)
-                        </label>
-
-                        <label>
-                            <input type="radio" name="mode" value="timeAttack" ${state.mode === 'timeAttack' ? 'checked' : ''} onchange="setMode('timeAttack')">
-                            Timed Mode (Race the Clock)
-                        </label>
-                        <label>
-                            <input type="radio" name="mode" value="ruleIdentification" ${state.mode === 'ruleIdentification' ? 'checked' : ''} onchange="setMode('ruleIdentification')">
-                            Rule Identification
-                        </label>
-                    </div>
-                </div>
-                <div class="options-section">
-                    <h3>Rules</h3>
-                    <div class="checkbox-group">
-                        ${Object.keys(state.rules).map(rule => {
-                            let isLocked = false;
-                            let reqLvl = RULE_REQS[rule] || 1;
-                            if (state.mode === 'career') {
-                                isLocked = state.level < reqLvl;
-                            }
-                            return `
-                            <label class="${isLocked ? 'locked' : ''}">
-                                <input type="checkbox" id="rule-${rule}" ${state.rules[rule] && !isLocked ? 'checked' : ''} ${isLocked ? 'disabled' : ''} onchange="toggleRule('${rule}')">
-                                ${RULE_LABELS[rule] || rule}${rule === 'combined' ? ' <span style="color: #ef4444; font-weight: 700; font-size: 0.9rem;">New</span>' : ''} ${isLocked ? '(Lvl ' + reqLvl + ')' : ''}
-                            </label>
-                            `;
-                        }).join('')}
-                    </div>
-                </div>
-                ${state.mode === 'practice' ? `
-                <div class="options-section">
-                    <h3>Practice Timer</h3>
-                    <div style="display: flex; gap: 0.5rem; align-items: center; margin-bottom: 1rem;">
-                        <input type="number" id="timer-input" min="5" max="300" placeholder="Secs" style="width: 70px; padding: 0.5rem; border-radius: 4px; background: rgba(15, 23, 42, 0.8); color: white; border: 1px solid var(--border-color);">
-                        <button class="btn" onclick="startTimer()" style="padding: 0.5rem 1rem; font-size: 0.9rem;">Start</button>
-                        ${state.timerActive ? `<button class="btn" onclick="stopTimer()" style="padding: 0.5rem 1rem; font-size: 0.9rem; background: #ef4444;">Stop</button>` : ''}
-                    </div>
-                </div>
-                ` : ''}
-                <div class="options-section">
-                    <h3>Difficulty</h3>
-                    <div class="radio-group">
-                        ${['easy', 'medium', 'hard', 'very hard'].map(diff => {
-                            let isLocked = false;
-                            let reqLvl = 1;
-                            if (state.mode === 'career') {
-                                if (diff === 'medium') reqLvl = 3;
-                                if (diff === 'hard') reqLvl = 5;
-                                if (diff === 'very hard') reqLvl = 8;
-                                isLocked = state.level < reqLvl;
-                            }
-                            return `
-                                <label class="${isLocked ? 'locked' : ''}">
-                                    <input type="radio" name="difficulty" value="${diff}" ${state.difficulty === diff ? 'checked' : ''} ${isLocked ? 'disabled' : ''} onchange="setDifficulty('${diff}')">
-                                    ${diff.charAt(0).toUpperCase() + diff.slice(1)} ${isLocked ? `(Lvl ${reqLvl})` : ''}
-                                </label>
-                            `;
-                        }).join('')}
-                    </div>
-                </div>
-            </div>
-        </div>
+        </section>
+        </main>
     `;
 
     // Render Math
-    if (state.problem && !state.gameOver) {
+    if (state.problem && !state.gameOver && !(state.mode === 'timeAttack' && state.timeAttackReady)) {
         const display = document.getElementById('math-display');
         if (display) {
             katex.render(state.problem.tex, display, {
@@ -2146,12 +2219,12 @@ function render() {
     }
 
     // Event Listeners
-    if (!state.gameOver) {
+    if (!state.gameOver && !(state.mode === 'timeAttack' && state.timeAttackReady)) {
         const subBtn = document.getElementById('submit-btn');
         if (subBtn) subBtn.addEventListener('click', handleSubmit);
         
         const skipBtn = document.getElementById('skip-btn');
-        if (skipBtn) skipBtn.addEventListener('click', nextProblem);
+        if (skipBtn) skipBtn.addEventListener('click', skipProblem);
         
         const ansInput = document.getElementById('answer-input');
         if (ansInput) {
@@ -2160,6 +2233,7 @@ function render() {
                 if (state.feedbackClass === 'incorrect') {
                     ansInput.classList.remove('input-error');
                 }
+                updateLivePreview();
             });
             ansInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
@@ -2172,6 +2246,7 @@ function render() {
                     }
                 }
             });
+            updateLivePreview();
             
             // Focus input & select text on incorrect for easy editing (desktop only, new problem or wrong answer)
             const isTouch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
@@ -2218,10 +2293,11 @@ window.toggleRule = function(rule) {
     if (state.mode === 'career') {
         if (state.level < (RULE_REQS[rule] || 1)) return;
     }
+    state.ruleError = '';
     state.rules[rule] = !state.rules[rule];
     if (!Object.values(state.rules).some(v => v)) {
         state.rules[rule] = true;
-        alert("At least one rule must be selected!");
+        state.ruleError = 'At least one rule must stay selected.';
         render();
         return;
     }
@@ -2295,32 +2371,82 @@ function timeAttackTick() {
     }
 }
 
+window.skipProblem = function() {
+    if (state.mode === 'timeAttack' && state.timerActive && state.problem && !state.gameOver) {
+        state.missedProblems.push({
+            tex: state.problem.tex,
+            userAnswer: '(skipped)',
+            correctTex: state.problem.correctTex,
+            steps: state.problem.steps || []
+        });
+        state.streak = 0;
+    }
+    nextProblem();
+};
+
+window.startTimeAttack = function() {
+    state.score = 0;
+    state.streak = 0;
+    state.roundMaxStreak = 0;
+    state.missedProblems = [];
+    state.gameOver = false;
+    state.timeUp = false;
+    state.timeAttackReady = false;
+    if (timerIntervalId) clearInterval(timerIntervalId);
+    state.timeLeft = 120;
+    state.timerActive = true;
+    timerIntervalId = setInterval(timeAttackTick, 1000);
+    nextProblem();
+};
+
+window.endTimedMode = function() {
+    if (state.mode !== 'timeAttack') return;
+    if (timerIntervalId) clearInterval(timerIntervalId);
+    state.timerActive = false;
+    saveStats();
+    state.gameOver = true;
+    state.timeUp = false;
+    render();
+};
+
 window.restartGame = function() {
     state.score = 0;
     state.streak = 0;
+    state.roundMaxStreak = 0;
+    state.missedProblems = [];
     state.gameOver = false;
     state.timeUp = false;
     if (timerIntervalId) clearInterval(timerIntervalId);
-    
+    state.timerActive = false;
+
     if (state.mode === 'timeAttack') {
+        state.timeAttackReady = true;
         state.timeLeft = 120;
-        state.timerActive = true;
-        timerIntervalId = setInterval(timeAttackTick, 1000);
-    } else {
-        state.timerActive = false;
+        state.feedbackText = '';
+        state.feedbackClass = '';
+        render();
+        return;
     }
+    state.timeAttackReady = false;
     nextProblem();
 };
 
 window.startTimer = function() {
     const inputEl = document.getElementById('timer-input');
-    if (!inputEl) return;
-    let secs = parseInt(inputEl.value, 10);
-    if (isNaN(secs) || secs <= 0) return;
-    secs = Math.min(300, Math.max(5, secs));
+    const rawVal = inputEl ? inputEl.value.trim() : '';
+    const mins = parseInt(rawVal, 10);
+    if (!rawVal || isNaN(mins) || mins < 1 || mins > 60) {
+        state.timerError = 'Enter a whole number between 1 and 60 minutes.';
+        const errEl = document.getElementById('timer-error');
+        if (errEl) errEl.textContent = state.timerError;
+        return;
+    }
+    state.timerError = '';
+    const secs = mins * 60;
     
     state.timeLeft = secs;
     state.practiceTimeLimit = secs;
+    state.practiceTimeLimitMins = mins;
     state.timerActive = true;
     state.gameOver = false;
     state.timeUp = false;
@@ -2439,6 +2565,7 @@ function handleSubmit() {
         if (state.mode === 'timeAttack') points *= 2; 
         state.score += points;
         state.streak += 1;
+        if (state.streak > state.roundMaxStreak) state.roundMaxStreak = state.streak;
         
         // Award XP
         let xpGained = 10;
@@ -2505,6 +2632,14 @@ function handleSubmit() {
         state.streak = 0;
         
         if (state.mode === 'timeAttack') {
+            if (!state.missedProblems.some(mp => mp.tex === state.problem.tex && mp.userAnswer === rawInput)) {
+                state.missedProblems.push({
+                    tex: state.problem.tex,
+                    userAnswer: rawInput,
+                    correctTex: state.problem.correctTex,
+                    steps: state.problem.steps || []
+                });
+            }
             state.timeLeft = Math.max(0, state.timeLeft - 5);
             saveStats();
             document.body.classList.add('flash-red');
