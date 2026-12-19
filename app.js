@@ -1899,7 +1899,7 @@ function render() {
         
         <div class="stats-board fade-in" style="display: flex; justify-content: center; gap: 2rem; margin-bottom: 1.5rem; color: #94a3b8; font-size: 0.9rem;">
             <div>High Score: <span style="color: #cbd5e1">${state.highScore}</span></div>
-            ${state.mode === 'timeAttack' ? `<div>Time Attack Max: <span style="color: #cbd5e1">${state.taHighScore}</span></div>` : ''}
+            ${state.mode === 'timeAttack' ? `<div>Timed Mode Max: <span style="color: #cbd5e1">${state.taHighScore}</span></div>` : ''}
             <div>Max Streak: <span style="color: #cbd5e1">${state.maxStreak}</span></div>
         </div>
         
@@ -2043,7 +2043,7 @@ function render() {
 
                         <label>
                             <input type="radio" name="mode" value="timeAttack" ${state.mode === 'timeAttack' ? 'checked' : ''} onchange="setMode('timeAttack')">
-                            Time Attack (Race the Clock)
+                            Timed Mode (Race the Clock)
                         </label>
                         <label>
                             <input type="radio" name="mode" value="ruleIdentification" ${state.mode === 'ruleIdentification' ? 'checked' : ''} onchange="setMode('ruleIdentification')">
