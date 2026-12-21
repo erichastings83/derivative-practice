@@ -21,11 +21,33 @@ function safeSetItem(key, val) {
     try { localStorage.setItem(key, val); } catch(e) {}
 }
 
+const VALID_MODES = ['practice', 'quiz', 'career', 'timeAttack', 'ruleIdentification'];
+const VALID_DIFFS = ['easy', 'medium', 'hard', 'very hard'];
+const VALID_RULES = ['basic', 'product', 'quotient', 'chain', 'combined'];
+
 const state = {
     rules: { basic: true, product: true, quotient: true, chain: true, combined: true },
-    difficulty: 'easy', // easy, medium, hard, very hard
-    mode: 'practice', // practice, survival
-    lives: 3,
+    modeRules: {
+        practice: { basic: true, product: true, quotient: true, chain: true, combined: true },
+        quiz: { basic: true, product: true, quotient: true, chain: true, combined: true },
+        career: { basic: true, product: false, quotient: false, chain: false, combined: false },
+        timeAttack: { basic: true, product: true, quotient: true, chain: true, combined: true },
+        ruleIdentification: { basic: true, product: true, quotient: true, chain: true, combined: true }
+    },
+    _difficulty: 'easy',
+    difficulties: { easy: true, medium: false, hard: false, 'very hard': false },
+    diffError: '',
+    get difficulty() {
+        const active = VALID_DIFFS.filter(d => this.difficulties[d]);
+        return active[0] || this._difficulty || 'easy';
+    },
+    set difficulty(val) {
+        if (VALID_DIFFS.includes(val)) {
+            this._difficulty = val;
+            for (const d of VALID_DIFFS) this.difficulties[d] = (d === val);
+        }
+    },
+    mode: 'practice',
     gameOver: false,
     timeUp: false,
     timeAttackReady: false,
@@ -34,23 +56,36 @@ const state = {
     recentExprs: [],
     recentShapes: [],
     timeLeft: 0,
+    deadline: 0,
+    warnedLowTime: false,
     practiceTimeLimit: 0,
     practiceTimeLimitMins: 0,
     timerActive: false,
     timerError: '',
     ruleError: '',
-    problem: null, 
+    pendingSettingsNote: '',
+    problem: null,
     score: 0,
     streak: 0,
+    attemptsOnCurrent: 0,
+    firstAttemptCorrect: 0,
+    totalSolved: 0,
+    scoredCurrentProblem: false,
     highScore: getStoredInt('calc_highScore', '0'),
     maxStreak: getStoredInt('calc_maxStreak', '0'),
     taHighScore: getStoredInt('calc_taHighScore', '0'),
+    quizHighScore: getStoredInt('calc_quizHighScore', '0'),
+    careerHighScore: getStoredInt('calc_careerHighScore', '0'),
+    tidHighScore: getStoredInt('calc_tidHighScore', '0'),
     xp: getStoredInt('calc_xp', '0'),
     level: getStoredInt('calc_level', '1'),
     feedbackText: '',
     feedbackClass: '',
     waitingForNext: false,
     stepsRevealed: 0,
+    prevStepsRevealed: 0,
+    solutionRevealed: false,
+    focusTarget: null,
     selectedRule: null,
     selectedQuizOption: null,
     currentInput: '',
@@ -65,6 +100,14 @@ const RULE_LABELS = {
     chain: 'Chain Rule',
     combined: 'Combined Rules'
 };
+const MODE_DESCRIPTIONS = {
+    practice: 'Untimed free play with hints, step-by-step solutions, and an optional personal timer.',
+    quiz: 'Multiple-choice practice (options A–D plus "None of the above") using keyboard shortcuts 1–5 or A–E.',
+    career: 'Earn XP and level up to unlock advanced derivative rules and harder difficulty tiers.',
+    timeAttack: 'Race the clock: start with 2 minutes, earn bonus time for correct answers, and review misses at the end.',
+    ruleIdentification: 'Identify the primary differentiation rule needed for each function without computing the full derivative.'
+};
+const TA_START_SECONDS = 120;
 const TIME_ATTACK_BONUS = {
     'easy': 30,
     'medium': 45,
@@ -76,14 +119,94 @@ function getXpForLevel(lvl) {
     return lvl * 100;
 }
 
+function getSelectedDifficulties() {
+    const diffReqs = { easy: 1, medium: 3, hard: 5, 'very hard': 8 };
+    const active = VALID_DIFFS.filter(d => state.difficulties[d] && (state.mode !== 'career' || state.level >= (diffReqs[d] || 1)));
+    return active.length > 0 ? active : ['easy'];
+}
+
+function announceStatus(msg) {
+    const el = document.getElementById('sr-status');
+    if (!el) return;
+    el.textContent = '';
+    setTimeout(() => { el.textContent = msg; }, 20);
+}
+
+function getModeBest() {
+    if (state.mode === 'timeAttack') return state.taHighScore;
+    if (state.mode === 'quiz') return state.quizHighScore;
+    if (state.mode === 'career') return state.careerHighScore;
+    if (state.mode === 'ruleIdentification') return state.tidHighScore;
+    return state.highScore;
+}
+
+function saveSettings() {
+    try {
+        safeSetItem('calc_settings_v1', JSON.stringify({
+            mode: state.mode,
+            difficulty: state.difficulty,
+            difficulties: state.difficulties,
+            modeRules: state.modeRules
+        }));
+    } catch (e) { }
+}
+
+function loadSettings() {
+    try {
+        const raw = localStorage.getItem('calc_settings_v1');
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        if (VALID_MODES.includes(parsed.mode)) state.mode = parsed.mode;
+        if (parsed.difficulties && typeof parsed.difficulties === 'object') {
+            for (const d of VALID_DIFFS) state.difficulties[d] = Boolean(parsed.difficulties[d]);
+            if (!VALID_DIFFS.some(d => state.difficulties[d])) state.difficulties.easy = true;
+        } else if (VALID_DIFFS.includes(parsed.difficulty)) {
+            state.difficulty = parsed.difficulty;
+        }
+        if (parsed.modeRules && typeof parsed.modeRules === 'object') {
+            for (const m of VALID_MODES) {
+                const mr = parsed.modeRules[m];
+                if (mr && typeof mr === 'object') {
+                    const cleaned = {};
+                    for (const r of VALID_RULES) {
+                        cleaned[r] = typeof mr[r] === 'boolean' ? mr[r] : state.modeRules[m][r];
+                    }
+                    if (m === 'career') {
+                        for (const r of VALID_RULES) {
+                            if (state.level < (RULE_REQS[r] || 1)) cleaned[r] = false;
+                        }
+                    }
+                    if (!Object.values(cleaned).some(Boolean)) cleaned.basic = true;
+                    state.modeRules[m] = cleaned;
+                }
+            }
+        }
+        state.rules = { ...state.modeRules[state.mode] };
+        if (state.mode === 'career') {
+            const diffReqs = { easy: 1, medium: 3, hard: 5, 'very hard': 8 };
+            for (const d of VALID_DIFFS) {
+                if (state.level < (diffReqs[d] || 1)) state.difficulties[d] = false;
+            }
+            if (!VALID_DIFFS.some(d => state.difficulties[d])) state.difficulties.easy = true;
+        }
+    } catch (e) { }
+}
+
 function saveStats() {
     if (state.mode === 'timeAttack' && state.score > state.taHighScore) state.taHighScore = state.score;
-    else if (state.mode !== 'timeAttack' && state.score > state.highScore) state.highScore = state.score;
-    
+    else if (state.mode === 'quiz' && state.score > state.quizHighScore) state.quizHighScore = state.score;
+    else if (state.mode === 'career' && state.score > state.careerHighScore) state.careerHighScore = state.score;
+    else if (state.mode === 'ruleIdentification' && state.score > state.tidHighScore) state.tidHighScore = state.score;
+    if (state.mode !== 'timeAttack' && state.score > state.highScore) state.highScore = state.score;
+
     if (state.streak > state.maxStreak) state.maxStreak = state.streak;
-    
+
     safeSetItem('calc_highScore', state.highScore);
     safeSetItem('calc_taHighScore', state.taHighScore);
+    safeSetItem('calc_quizHighScore', state.quizHighScore);
+    safeSetItem('calc_careerHighScore', state.careerHighScore);
+    safeSetItem('calc_tidHighScore', state.tidHighScore);
     safeSetItem('calc_maxStreak', state.maxStreak);
     safeSetItem('calc_xp', state.xp);
     safeSetItem('calc_level', state.level);
@@ -1709,12 +1832,12 @@ function generateProblem(retries = 20) {
     const rule = activeRules[rnd(0, activeRules.length - 1)];
     const v = getVar();
     const notation = getNotation(v);
-    
-
+    const activeDiffs = getSelectedDifficulties();
+    const diff = activeDiffs[rnd(0, activeDiffs.length - 1)];
     
     let gen;
     try {
-        gen = generators[rule].generate(v, state.difficulty);
+        gen = generators[rule].generate(v, diff);
     } catch(e) {
         console.error("Generator error", e);
         return generateProblem(retries - 1);
@@ -1755,9 +1878,10 @@ function generateProblem(retries = 20) {
         correctTex,
         varName: v,
         rule,
+        difficulty: diff,
         rules: gen.rules || [rule]
     };
-    prob.quizData = generateQuizOptions(rule, v, state.difficulty, correctTex);
+    prob.quizData = generateQuizOptions(rule, v, diff, correctTex);
     return prob;
 }
 
@@ -1928,12 +2052,13 @@ function render() {
                     ${state.timerActive ? `<div>Time: <span class="stats-value" id="timer-display" style="color: ${state.timeLeft <= 10 ? '#ef4444' : ''}">${Math.floor(state.timeLeft / 60)}:${(state.timeLeft % 60).toString().padStart(2, '0')}</span></div>` : ''}
                 </div>
                 <div class="stats-board">
-                    <div>Best: <span>${state.highScore}</span></div>
-                    ${state.mode === 'timeAttack' ? `<div>Timed Mode Best: <span>${state.taHighScore}</span></div>` : ''}
+                    <div>Best: <span>${getModeBest()}</span></div>
                     <div>Max Streak: <span>${state.maxStreak}</span></div>
+                    ${state.totalSolved > 0 ? `<div>First-Try: <span>${state.firstAttemptCorrect}/${state.totalSolved}</span></div>` : ''}
                 </div>
             </div>
         </header>
+        <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
         ${state.mode === 'career' ? `
         <div class="xp-bar-container">
@@ -1962,13 +2087,14 @@ function render() {
                         </label>
                         <label>
                             <input type="radio" name="mode" value="timeAttack" ${state.mode === 'timeAttack' ? 'checked' : ''} onchange="setMode('timeAttack')">
-                            Timed Mode (2m)
+                            Timed Mode
                         </label>
                         <label>
                             <input type="radio" name="mode" value="ruleIdentification" ${state.mode === 'ruleIdentification' ? 'checked' : ''} onchange="setMode('ruleIdentification')">
                             Rule Identification
                         </label>
                     </div>
+                    <p class="mode-desc">${escapeHtml(MODE_DESCRIPTIONS[state.mode] || '')}</p>
                 </div>
                 <div class="options-section">
                     <h3>Rules</h3>
@@ -1987,48 +2113,60 @@ function render() {
                 </div>
                 <div class="options-section">
                     <h3>Difficulty</h3>
-                    <div class="radio-group">
-                        ${['easy', 'medium', 'hard', 'very hard'].map(diff => {
+                    <div class="checkbox-group">
+                        ${VALID_DIFFS.map(diff => {
                             const reqLvl = diff === 'medium' ? 3 : (diff === 'hard' ? 5 : (diff === 'very hard' ? 8 : 1));
                             const isLocked = state.mode === 'career' && state.level < reqLvl;
                             return `
                             <label class="${isLocked ? 'locked' : ''}" ${isLocked ? 'aria-disabled="true"' : ''}>
-                                <input type="radio" name="difficulty" value="${diff}" ${state.difficulty === diff ? 'checked' : ''} ${isLocked ? 'disabled aria-disabled="true"' : ''} onchange="setDifficulty('${diff}')">
+                                <input type="checkbox" name="difficulty" value="${diff}" ${state.difficulties[diff] && !isLocked ? 'checked' : ''} ${isLocked ? 'disabled aria-disabled="true"' : ''} onchange="toggleDifficulty('${diff}')">
                                 ${diff.charAt(0).toUpperCase() + diff.slice(1)} ${isLocked ? `<span class="rule-tag">(Lvl ${reqLvl})</span>` : ''}
                             </label>`;
                         }).join('')}
                     </div>
+                    ${state.diffError ? `<div id="diff-error" class="rule-error" role="alert">${escapeHtml(state.diffError)}</div>` : ''}
                 </div>
                 ${state.mode === 'practice' ? `
                 <div class="options-section">
                     <h3>Practice Timer</h3>
+                    <p class="timer-subdesc">Optional personal countdown during untimed Practice.</p>
                     <div class="timer-controls">
-                        <input type="number" id="timer-input" min="1" max="60" placeholder="1-60m" value="${state.practiceTimeLimitMins || ''}">
+                        <label for="timer-input" class="sr-only">Practice timer duration in minutes (1 to 60)</label>
+                        <input type="number" id="timer-input" aria-label="Practice timer minutes" min="1" max="60" placeholder="1-60m" value="${state.practiceTimeLimitMins || ''}">
                         <button class="btn btn-secondary btn-sm" onclick="startTimer()">Start</button>
                         ${state.timerActive ? `<button class="btn btn-ghost-danger btn-sm" onclick="stopTimer()">Stop</button>` : ''}
                     </div>
                     ${state.timerError ? `<div id="timer-error" class="timer-error">${escapeHtml(state.timerError)}</div>` : '<div id="timer-error" class="timer-error"></div>'}
                 </div>
                 ` : ''}
+                ${state.pendingSettingsNote ? `<div class="pending-settings-note" role="status">${escapeHtml(state.pendingSettingsNote)}</div>` : ''}
             </div>
         </aside>
 
         <section class="practice-column">
         ${state.mode === 'timeAttack' && state.timeAttackReady ? `
-        <div class="glass-card fade-in ta-ready-card">
-            <h2>Timed Mode &mdash; 2 Minutes</h2>
-            <p>Choose your rules and difficulty on the left, then click <strong>Start</strong> when ready. Correct answers add bonus time (<strong>+${TIME_ATTACK_BONUS[state.difficulty] || 45}s</strong> on ${state.difficulty.charAt(0).toUpperCase() + state.difficulty.slice(1)}); missed or skipped problems are saved for review when time runs out or you click <strong>End Timed Mode</strong>.</p>
+        <div class="glass-card ta-ready-card">
+            <h2>Timed Mode</h2>
+            ${(() => {
+                const selDiffs = getSelectedDifficulties();
+                const bonuses = selDiffs.map(d => TIME_ATTACK_BONUS[d] || 45);
+                const minB = Math.min(...bonuses), maxB = Math.max(...bonuses);
+                const bonusDesc = selDiffs.length === 1
+                    ? `<strong>+${minB}s</strong> on ${selDiffs[0].charAt(0).toUpperCase() + selDiffs[0].slice(1)}`
+                    : `<strong>+${minB}s to +${maxB}s</strong> depending on difficulty`;
+                return `<p>You start with <strong>${TA_START_SECONDS / 60} minutes</strong>. Each correct answer adds bonus time (${bonusDesc}). Choose your rules and difficulty on the left, then click <strong>Start Timed Mode</strong> when ready.</p>`;
+            })()}
             <button class="btn btn-primary" id="btn-start-ta" onclick="startTimeAttack()">Start Timed Mode</button>
         </div>
         ` : state.gameOver ? `
-        <div class="glass-card fade-in" style="text-align: center;">
-            <h2 style="color: ${state.timeUp ? '#ef4444' : '#93c5fd'}; font-size: 2.2rem; margin-bottom: 0.75rem;">${state.timeUp ? "TIME'S UP!" : (state.mode === 'timeAttack' ? "TIMED MODE ENDED" : "GAME OVER")}</h2>
+        <div class="glass-card ta-gameover-card">
+            <h2 class="ta-gameover-title${state.timeUp ? ' is-timeup' : ''}">${state.timeUp ? "TIME'S UP!" : (state.mode === 'timeAttack' ? "TIMED MODE ENDED" : "GAME OVER")}</h2>
             <div class="ta-summary-stats">
                 <div><span class="ta-stat-label">Final Score</span><strong>${state.score}</strong></div>
                 <div><span class="ta-stat-label">Round Best Streak</span><strong>${state.roundMaxStreak}</strong></div>
-                <div><span class="ta-stat-label">All-Time Best</span><strong>${state.mode === 'timeAttack' ? state.taHighScore : state.highScore}</strong></div>
+                <div><span class="ta-stat-label">All-Time Best</span><strong>${getModeBest()}</strong></div>
             </div>
-            <button class="btn btn-primary" onclick="restartGame()" style="margin-bottom: 1.5rem;">Play Again</button>
+            <button class="btn btn-primary ta-play-again-btn" onclick="restartGame()">Play Again</button>
             ${state.missedProblems.length > 0 ? `
             <div class="ta-misses">
                 <h3>Review Missed Problems (${state.missedProblems.length})</h3>
@@ -2050,10 +2188,10 @@ function render() {
                     </div>
                 `).join('')}
             </div>
-            ` : `<p style="color: #86efac;">Perfect round &mdash; no missed problems!</p>`}
+            ` : `<p class="ta-perfect-msg">Perfect round &mdash; no missed problems!</p>`}
         </div>
         ` : `
-        <div class="glass-card fade-in">
+        <div class="glass-card">
             <div class="practice-area">
                 <div class="problem-container" id="math-display">
                     <!-- KaTeX renders here -->
@@ -2066,9 +2204,9 @@ function render() {
                     <code class="preview-text">${escapeHtml(state.currentInput)}</code>
                 </div>
                 ` : ''}
-                <div class="input-group" style="display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap;">
+                <div class="input-group tid-group" role="radiogroup" aria-label="Rule choices">
                     ${Object.keys(RULE_LABELS).map(r => `
-                    <button type="button" class="btn ${state.selectedRule === r ? 'selected' : ''}" onclick="selectRule('${r}')" aria-pressed="${state.selectedRule === r ? 'true' : 'false'}" style="background: ${state.selectedRule === r ? '#2563eb' : '#1e293b'}; border: 2px solid ${state.selectedRule === r ? '#3b82f6' : '#334155'};" ${state.waitingForNext ? 'disabled' : ''}>${RULE_LABELS[r]}</button>
+                    <button type="button" role="radio" aria-checked="${state.selectedRule === r ? 'true' : 'false'}" aria-pressed="${state.selectedRule === r ? 'true' : 'false'}" class="btn tid-btn ${state.selectedRule === r ? 'selected' : ''}" onclick="selectRule('${r}')" ${state.waitingForNext ? 'disabled' : ''}>${RULE_LABELS[r]}</button>
                     `).join('')}
                 </div>
                 ` : state.mode === 'quiz' ? `
@@ -2109,6 +2247,7 @@ function render() {
                         `;
                     }).join('') : ''}
                 </div>
+                ${!state.waitingForNext ? `<p class="kbd-hint">Keys <code>A</code>&ndash;<code>E</code> or <code>1</code>&ndash;<code>5</code> to select, <code>Enter</code> to check.</p>` : ''}
                 ` : `
                 <div class="input-group">
                     ${state.waitingForNext ? `
@@ -2117,9 +2256,11 @@ function render() {
                         <code class="preview-text">${escapeHtml(state.currentInput)}</code>
                     </div>
                     ` : ''}
+                    <label for="answer-input" class="sr-only">Enter your derivative answer</label>
                     <input type="text"
                            id="answer-input"
-                           placeholder="Type derivative (e.g. 6x^2 + cos(x))"
+                           aria-label="Enter your derivative answer"
+                           placeholder="Type derivative (e.g. 6${(state.problem && state.problem.varName) || 'x'}^2 + cos(${(state.problem && state.problem.varName) || 'x'}))"
                            autocomplete="off"
                            autocapitalize="off"
                            autocorrect="off"
@@ -2165,10 +2306,10 @@ function render() {
                 <div id="feedback-msg" class="feedback ${state.feedbackClass}" aria-live="polite" role="status">${state.feedbackText}</div>
 
                 <div id="steps-container" class="steps-container" style="display: ${state.stepsRevealed > 0 ? 'block' : 'none'};">
-                    <h3>Step-by-Step Guidance:</h3>
+                    <h3 class="steps-heading">Step-by-Step Guidance:</h3>
                     <ul class="steps-list">
-                        ${state.problem ? state.problem.steps.slice(0, state.stepsRevealed).map((step) => `
-                            <li class="step-item fade-in">${renderInlineMath(step)}</li>
+                        ${state.problem ? state.problem.steps.slice(0, state.stepsRevealed).map((step, idx) => `
+                            <li class="step-item${idx >= state.prevStepsRevealed ? ' fade-in' : ''}">${renderInlineMath(step)}</li>
                         `).join('') : ''}
                     </ul>
                 </div>
@@ -2250,9 +2391,14 @@ function render() {
             });
             updateLivePreview();
             
-            // Focus input & select text on incorrect for easy editing (desktop only, new problem or wrong answer)
             const isTouch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-            if (!state.waitingForNext && !isTouch && (state.focusPending || state.feedbackClass === 'incorrect')) {
+            const reqFocus = state.focusTarget;
+            state.focusTarget = null;
+            if (reqFocus) {
+                const tEl = document.getElementById(reqFocus);
+                if (tEl && !tEl.disabled) tEl.focus();
+                else if (!isTouch) ansInput.focus();
+            } else if (!state.waitingForNext && !isTouch && (state.focusPending || state.feedbackClass === 'incorrect')) {
                 ansInput.focus();
                 if (state.feedbackClass === 'incorrect') {
                     ansInput.select();
@@ -2272,6 +2418,7 @@ function render() {
             }
         }
     }
+    state.prevStepsRevealed = state.stepsRevealed;
 }
 
 // Actions
@@ -2280,6 +2427,7 @@ window.showHint = function() {
     if (state.stepsRevealed < state.problem.steps.length) {
         state.stepsRevealed++;
         state.streak = 0;
+        state.focusTarget = 'hint-btn';
         render();
     }
 };
@@ -2287,6 +2435,7 @@ window.showHint = function() {
 window.showSolution = function() {
     if (!state.problem) return;
     state.stepsRevealed = state.problem.steps.length;
+    state.solutionRevealed = true;
     state.streak = 0;
     render();
 };
@@ -2303,7 +2452,15 @@ window.toggleRule = function(rule) {
         render();
         return;
     }
-    if (state.problem && !state.rules[state.problem.rule]) {
+    state.modeRules[state.mode] = { ...state.rules };
+    saveSettings();
+    const hasDraft = !state.waitingForNext && !state.gameOver && state.currentInput && state.currentInput.trim().length > 0 && state.mode !== 'quiz' && state.mode !== 'ruleIdentification';
+    if (hasDraft) {
+        state.pendingSettingsNote = 'Rule selection updated — it will apply to the next problem so your current answer is not lost.';
+        render();
+        return;
+    }
+    if (state.problem && !state.rules[state.problem.rule] && (state.mode !== 'timeAttack' || !state.timeAttackReady)) {
         nextProblem();
     } else {
         render();
@@ -2323,53 +2480,97 @@ window.selectQuizOption = function(optId) {
 };
 
 window.setDifficulty = function(diff) {
+    state.diffError = '';
     state.difficulty = diff;
-    render();
+    saveSettings();
+    const hasDraft = !state.waitingForNext && !state.gameOver && state.currentInput && state.currentInput.trim().length > 0 && state.mode !== 'quiz' && state.mode !== 'ruleIdentification';
+    if (hasDraft) {
+        state.pendingSettingsNote = `Difficulty set to ${diff.charAt(0).toUpperCase() + diff.slice(1)} — it will apply to the next problem so your current answer is not lost.`;
+        render();
+        return;
+    }
+    if (state.mode !== 'timeAttack' || !state.timeAttackReady) {
+        nextProblem();
+    } else {
+        render();
+    }
+};
+
+window.toggleDifficulty = function(diff) {
+    if (!VALID_DIFFS.includes(diff)) return;
+    const active = VALID_DIFFS.filter(d => state.difficulties[d]);
+    if (state.difficulties[diff] && active.length <= 1) {
+        state.diffError = 'At least one difficulty must remain selected.';
+        render();
+        return;
+    }
+    state.diffError = '';
+    state.difficulties[diff] = !state.difficulties[diff];
+    saveSettings();
+    const hasDraft = !state.waitingForNext && !state.gameOver && state.currentInput && state.currentInput.trim().length > 0 && state.mode !== 'quiz' && state.mode !== 'ruleIdentification';
+    if (hasDraft) {
+        state.pendingSettingsNote = 'Difficulty selection updated — it will apply to the next problem so your current answer is not lost.';
+        render();
+        return;
+    }
+    if (state.mode !== 'timeAttack' || !state.timeAttackReady) {
+        nextProblem();
+    } else {
+        render();
+    }
 };
 
 window.setMode = function(mode) {
     if (mode === 'survival') return;
-    if (state.mode === 'practice') {
-        state.practiceRules = { ...state.rules };
-    }
+    state.modeRules[state.mode] = { ...state.rules };
     state.mode = mode;
+    state.rules = { ...(state.modeRules[mode] || state.rules) };
     if (mode === 'career') {
         for (let r in RULE_REQS) {
             if (state.level < RULE_REQS[r]) state.rules[r] = false;
         }
         if (!Object.values(state.rules).some(v => v)) state.rules.basic = true;
-        
-        const diffReqs = { 'very hard': 8, hard: 5, medium: 3, easy: 1 };
-        if (state.level < (diffReqs[state.difficulty] || 1)) {
-            if (state.level >= 8) state.difficulty = 'very hard';
-            else if (state.level >= 5) state.difficulty = 'hard';
-            else if (state.level >= 3) state.difficulty = 'medium';
-            else state.difficulty = 'easy';
+        const diffReqs = { easy: 1, medium: 3, hard: 5, 'very hard': 8 };
+        for (const d of VALID_DIFFS) {
+            if (state.level < (diffReqs[d] || 1)) state.difficulties[d] = false;
         }
-    } else if (mode === 'practice' && state.practiceRules) {
-        state.rules = { ...state.practiceRules };
+        if (!VALID_DIFFS.some(d => state.difficulties[d])) state.difficulties.easy = true;
     }
+    if (!Object.values(state.rules).some(v => v)) state.rules.basic = true;
+    state.modeRules[mode] = { ...state.rules };
+    state.timerError = '';
+    state.diffError = '';
+    state.ruleError = '';
+    state.pendingSettingsNote = '';
+    saveSettings();
     stopTimer();
     restartGame();
 };
 
 function timeAttackTick() {
     if (!state.timerActive || state.mode !== 'timeAttack') return;
-    state.timeLeft -= 1;
+    state.timeLeft = Math.max(0, Math.ceil((state.deadline - Date.now()) / 1000));
     
     const timeEl = document.getElementById('timer-display');
     if (timeEl) {
         const m = Math.floor(state.timeLeft / 60);
         const s = state.timeLeft % 60;
         timeEl.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+        if (state.timeLeft <= 10) timeEl.style.color = '#ef4444';
     }
     
     if (state.timeLeft <= 0) {
         clearInterval(timerIntervalId);
+        timerIntervalId = null;
         state.timerActive = false;
+        state.deadline = 0;
         state.gameOver = true;
         state.timeUp = true;
         render();
+        announceStatus(`Time's up. Final score ${state.score}.`);
+    } else if (state.timeLeft <= 10 && !state.warnedLowTime) {
+        state.warnedLowTime = true;
+        announceStatus('10 seconds remaining.');
     }
 }
 
@@ -2394,21 +2595,26 @@ window.startTimeAttack = function() {
     state.gameOver = false;
     state.timeUp = false;
     state.timeAttackReady = false;
+    state.warnedLowTime = false;
     if (timerIntervalId) clearInterval(timerIntervalId);
-    state.timeLeft = 120;
+    state.timeLeft = TA_START_SECONDS;
+    state.deadline = Date.now() + TA_START_SECONDS * 1000;
     state.timerActive = true;
-    timerIntervalId = setInterval(timeAttackTick, 1000);
+    timerIntervalId = setInterval(timeAttackTick, 500);
     nextProblem();
 };
 
 window.endTimedMode = function() {
     if (state.mode !== 'timeAttack') return;
     if (timerIntervalId) clearInterval(timerIntervalId);
+    timerIntervalId = null;
     state.timerActive = false;
+    state.deadline = 0;
     saveStats();
     state.gameOver = true;
     state.timeUp = false;
     render();
+    announceStatus(`Timed Mode ended. Final score ${state.score}.`);
 };
 
 window.restartGame = function() {
@@ -2418,12 +2624,15 @@ window.restartGame = function() {
     state.missedProblems = [];
     state.gameOver = false;
     state.timeUp = false;
+    state.warnedLowTime = false;
     if (timerIntervalId) clearInterval(timerIntervalId);
+    timerIntervalId = null;
     state.timerActive = false;
+    state.deadline = 0;
 
     if (state.mode === 'timeAttack') {
         state.timeAttackReady = true;
-        state.timeLeft = 120;
+        state.timeLeft = TA_START_SECONDS;
         state.feedbackText = '';
         state.feedbackClass = '';
         render();
@@ -2447,6 +2656,7 @@ window.startTimer = function() {
     const secs = mins * 60;
     
     state.timeLeft = secs;
+    state.deadline = Date.now() + secs * 1000;
     state.practiceTimeLimit = secs;
     state.practiceTimeLimitMins = mins;
     state.timerActive = true;
@@ -2458,8 +2668,11 @@ window.startTimer = function() {
     if (timerIntervalId) clearInterval(timerIntervalId);
     timerIntervalId = setInterval(() => {
         if (!state.timerActive) return;
-        if (state.waitingForNext && state.mode === 'practice') return;
-        state.timeLeft -= 1;
+        if (state.waitingForNext && state.mode === 'practice') {
+            state.deadline = Date.now() + state.timeLeft * 1000;
+            return;
+        }
+        state.timeLeft = Math.max(0, Math.ceil((state.deadline - Date.now()) / 1000));
         
         const timeEl = document.getElementById('timer-display');
         if (timeEl) {
@@ -2477,20 +2690,24 @@ window.startTimer = function() {
                 showSolution();
             } else {
                 clearInterval(timerIntervalId);
+                timerIntervalId = null;
                 state.timerActive = false;
+                state.deadline = 0;
                 state.gameOver = true;
                 state.timeUp = true;
                 render();
             }
         }
-    }, 1000);
+    }, 500);
     
     nextProblem();
 };
 
 window.stopTimer = function() {
     if (timerIntervalId) clearInterval(timerIntervalId);
+    timerIntervalId = null;
     state.timerActive = false;
+    state.deadline = 0;
     state.timeUp = false;
     render();
 };
@@ -2525,6 +2742,11 @@ function nextProblem() {
     state.feedbackClass = '';
     state.waitingForNext = false;
     state.stepsRevealed = 0;
+    state.prevStepsRevealed = 0;
+    state.solutionRevealed = false;
+    state.scoredCurrentProblem = false;
+    state.attemptsOnCurrent = 0;
+    state.pendingSettingsNote = '';
     state.selectedRule = null;
     state.selectedQuizOption = null;
     state.currentInput = '';
@@ -2533,13 +2755,14 @@ function nextProblem() {
     if (oldInput) oldInput.value = '';
     if (state.mode === 'practice' && state.timerActive && state.practiceTimeLimit > 0) {
         state.timeLeft = state.practiceTimeLimit;
+        state.deadline = Date.now() + state.practiceTimeLimit * 1000;
         state.timeUp = false;
     }
     render();
 }
 
 function handleSubmit() {
-    if (!state.problem) return;
+    if (!state.problem || state.waitingForNext || state.scoredCurrentProblem) return;
     state.lastSubmitTime = Date.now();
     let isCorrect = false;
     let processedInput = "";
@@ -2581,41 +2804,51 @@ function handleSubmit() {
     }
     
     if (isCorrect) {
-        let points = 10 + (state.streak * 5);
-        if (state.mode === 'timeAttack') points *= 2; 
-        state.score += points;
-        state.streak += 1;
-        if (state.streak > state.roundMaxStreak) state.roundMaxStreak = state.streak;
-        
-        // Award XP
-        let xpGained = 10;
-        if (state.difficulty === 'medium') xpGained = 20;
-        if (state.difficulty === 'hard') xpGained = 30;
-        if (state.difficulty === 'very hard') xpGained = 50;
-        
-        state.xp += xpGained;
-        
+        state.scoredCurrentProblem = true;
+        const probDiff = (state.problem && state.problem.difficulty) || state.difficulty;
+        let points = 0;
         let levelUpMsg = '';
-        while (state.xp >= getXpForLevel(state.level)) {
-            state.xp -= getXpForLevel(state.level);
-            state.level += 1;
-            levelUpMsg = ' • 🎊 LEVEL UP!';
-            document.body.classList.add('flash-gold');
-            setTimeout(() => document.body.classList.remove('flash-gold'), 600);
-        }
-        
         let timeBonusMsg = '';
-        if (state.mode === 'timeAttack') {
-            const bonus = TIME_ATTACK_BONUS[state.difficulty] || 45;
-            state.timeLeft += bonus;
-            timeBonusMsg = ` • ⏱️ +${bonus}s`;
+        let comboMsg = '';
+
+        if (!state.solutionRevealed) {
+            points = 10 + (state.streak * 5);
+            if (state.mode === 'timeAttack') points *= 2;
+            state.score += points;
+            state.streak += 1;
+            state.totalSolved += 1;
+            if (state.attemptsOnCurrent === 0 && state.stepsRevealed === 0) {
+                state.firstAttemptCorrect += 1;
+            }
+            if (state.streak > state.roundMaxStreak) state.roundMaxStreak = state.streak;
+
+            if (state.mode === 'career') {
+                let xpGained = 10;
+                if (probDiff === 'medium') xpGained = 20;
+                if (probDiff === 'hard') xpGained = 30;
+                if (probDiff === 'very hard') xpGained = 50;
+                state.xp += xpGained;
+                while (state.xp >= getXpForLevel(state.level)) {
+                    state.xp -= getXpForLevel(state.level);
+                    state.level += 1;
+                    levelUpMsg = ' • 🎊 LEVEL UP!';
+                    document.body.classList.add('flash-gold');
+                    setTimeout(() => document.body.classList.remove('flash-gold'), 600);
+                }
+            }
+
+            if (state.mode === 'timeAttack') {
+                const bonus = TIME_ATTACK_BONUS[probDiff] || 45;
+                state.deadline += bonus * 1000;
+                state.timeLeft = Math.max(0, Math.ceil((state.deadline - Date.now()) / 1000));
+                timeBonusMsg = ` • ⏱️ +${bonus}s`;
+            }
+
+            saveStats();
+            if (state.streak >= 3) comboMsg = ' • 🔥 COMBO!';
         }
         
-        saveStats();
-        
-        let comboMsg = '';
-        if (state.streak >= 3) comboMsg = ' • 🔥 COMBO!';
-        
+        const usedHints = state.stepsRevealed > 0;
         state.waitingForNext = true;
         state.stepsRevealed = state.problem.steps.length;
         
@@ -2623,20 +2856,25 @@ function handleSubmit() {
         if (state.mode === 'quiz') {
             const quizData = state.problem.quizData;
             if (quizData.isNoneCorrect) {
-                quizCorrectDetail = `<div style="margin-top: 0.6rem; font-size: 1.05rem; color: #a7f3d0;">Option (${quizData.correctOptionId}) is correct! None of the choices matched the true derivative: <span id="quiz-correct-math-reveal"></span></div>`;
+                quizCorrectDetail = `<div class="quiz-none-reveal">Option (${quizData.correctOptionId}) is correct! None of the choices matched the true derivative: <span id="quiz-correct-math-reveal"></span></div>`;
             } else {
-                quizCorrectDetail = `<div style="margin-top: 0.5rem; font-size: 1.05rem; color: #a7f3d0;">Option (${quizData.correctOptionId}) is correct!</div>`;
+                quizCorrectDetail = `<div class="quiz-none-reveal">Option (${quizData.correctOptionId}) is correct!</div>`;
             }
         }
         
+        const completionTag = state.solutionRevealed
+            ? '(After viewing solution — no points or XP)'
+            : (usedHints ? '(With hints)' : (state.attemptsOnCurrent > 0 ? '(After retry)' : '(First attempt)'));
+
         state.feedbackText = `
             <div class="feedback-correct-card">
                 <div class="feedback-correct-badge">
-                    <span class="feedback-icon">🎉</span>
+                    <span class="feedback-icon">✓</span>
                     <span class="feedback-title">CORRECT!</span>
                 </div>
                 <div class="feedback-details">
-                    <span class="feedback-points">+${points} points</span>
+                    ${points > 0 ? `<span class="feedback-points">+${points} points</span>` : ''}
+                    <span class="feedback-points">${completionTag}</span>
                     ${timeBonusMsg ? `<span class="feedback-time-bonus">${timeBonusMsg}</span>` : ''}
                     ${comboMsg ? `<span class="feedback-combo">${comboMsg}</span>` : ''}
                     ${levelUpMsg ? `<span class="feedback-levelup">${levelUpMsg}</span>` : ''}
@@ -2646,10 +2884,12 @@ function handleSubmit() {
         `;
         state.feedbackClass = 'correct';
         render();
+        announceStatus(`Correct. Score ${state.score}, streak ${state.streak}.`);
         const nb = document.getElementById('next-btn');
         if (nb) nb.focus();
     } else {
         state.streak = 0;
+        state.attemptsOnCurrent += 1;
         
         if (state.mode === 'timeAttack') {
             if (!state.missedProblems.some(mp => mp.tex === state.problem.tex && mp.userAnswer === rawInput)) {
@@ -2660,22 +2900,26 @@ function handleSubmit() {
                     steps: state.problem.steps || []
                 });
             }
-            state.timeLeft = Math.max(0, state.timeLeft - 5);
+            state.deadline = Math.max(Date.now(), state.deadline - 5000);
+            state.timeLeft = Math.max(0, Math.ceil((state.deadline - Date.now()) / 1000));
             saveStats();
             document.body.classList.add('flash-red');
             setTimeout(() => document.body.classList.remove('flash-red'), 300);
             
             if (state.timeLeft === 0) {
                 clearInterval(timerIntervalId);
+                timerIntervalId = null;
                 state.timerActive = false;
+                state.deadline = 0;
                 state.gameOver = true;
                 state.timeUp = true;
                 render();
+                announceStatus(`Time's up. Final score ${state.score}.`);
                 return;
             }
         }
         
-        state.feedbackText = `<span class="wrong-answer-echo">"${escapeHtml(rawInput)}"</span> is incorrect. Try again!`;
+        state.feedbackText = `✗ <span class="wrong-answer-echo">"${escapeHtml(rawInput)}"</span> is incorrect. Try again!`;
         state.feedbackClass = 'incorrect';
         render();
     }
@@ -2792,5 +3036,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (k === 'E' || k === '5') { window.selectQuizOption('E'); return; }
         }
     });
-    nextProblem();
+    loadSettings();
+    restartGame();
 });
