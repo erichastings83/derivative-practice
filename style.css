@@ -117,15 +117,48 @@ input[type="checkbox"], input[type="radio"] {
     border-radius: 12px;
     min-height: 100px;
     display: flex;
-    justify-content: flex-start;
-    align-items: center;
+    flex-direction: column;
+    justify-content: center;
+    align-items: stretch;
+    gap: 0.45rem;
     position: relative;
-    overflow-x: auto;
-    overflow-y: hidden;
     max-width: 100%;
-    -webkit-overflow-scrolling: touch;
 }
 
+.problem-prompt {
+    font-size: clamp(0.95rem, 2.2vw, 1.15rem);
+    font-weight: 500;
+    color: #cbd5e1;
+    text-align: center;
+    line-height: 1.45;
+    white-space: normal;
+    overflow-wrap: break-word;
+}
+
+.problem-formula-scroll {
+    width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 0.25rem;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+.problem-formula-scroll::-webkit-scrollbar {
+    height: 6px;
+}
+.problem-formula-scroll::-webkit-scrollbar-track {
+    background: transparent;
+}
+.problem-formula-scroll::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.35);
+    border-radius: 9999px;
+}
+.problem-formula-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.55);
+}
+
+.problem-formula-scroll > .katex-display,
 .problem-container > .katex-display {
     margin: 0 auto;
     max-width: none;
@@ -850,7 +883,7 @@ input[type="checkbox"], input[type="radio"] {
     font-weight: 600;
 }
 .live-preview-pending {
-    color: #94a3b8;
+    color: #b0bfd2;
 }
 
 .type-help {
@@ -1201,6 +1234,55 @@ input[type="checkbox"], input[type="radio"] {
 .step-item {
     margin-bottom: 0.8rem;
     line-height: 1.5;
+}
+
+.ta-ready-bonus-table {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 0.5rem;
+    margin: 0.9rem 0 1.25rem;
+    text-align: center;
+}
+.ta-ready-bonus-item {
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 8px;
+    padding: 0.45rem 0.6rem;
+    font-size: 0.85rem;
+    color: #cbd5e1;
+}
+.ta-ready-bonus-item.is-active {
+    border-color: rgba(59, 130, 246, 0.55);
+    background: rgba(37, 99, 235, 0.14);
+}
+.ta-ready-bonus-item strong {
+    display: block;
+    color: #93c5fd;
+    font-size: 0.98rem;
+}
+
+.solution-details {
+    margin-top: 0.6rem;
+}
+.solution-details summary {
+    cursor: pointer;
+    color: #93c5fd;
+    font-weight: 600;
+    font-size: 0.92rem;
+    user-select: none;
+    width: fit-content;
+    margin-bottom: 0.5rem;
+}
+.solution-details summary:hover {
+    text-decoration: underline;
+}
+
+.rule-explain-detail {
+    margin-top: 0.45rem;
+    font-size: 0.95rem;
+    color: #e2e8f0;
+    font-weight: 400;
+    line-height: 1.45;
 }
 
 .ta-miss-steps {

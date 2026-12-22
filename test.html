@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Derivative Practice — Regression &amp; Audit Suite</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css" crossorigin="anonymous">
+  <link rel="stylesheet" href="style.css?v=11">
+  <script src="https://unpkg.com/mathjs@11.8.0/lib/browser/math.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.js" crossorigin="anonymous"></script>
+</head>
+<body>
+<div id="app"></div>
+<pre id="output" style="padding:1rem;background:#0f172a;color:#e2e8f0;font-family:monospace;white-space:pre-wrap;"></pre>
+<script>
+window._errs = [];
+const _oe = console.error;
+console.error = (...a) => { window._errs.push(a.join(' ')); _oe.apply(console, a); };
+</script>
+<script src="app.js?v=13"></script>
+<script>
+setTimeout(() => {
+  const N_PER_BUCKET = 300;
+  const rules = ['basic', 'product', 'quotient', 'chain', 'combined'];
+  const diffs = ['easy', 'medium', 'hard', 'very hard'];
+  const failCounts = {};
+  const sampleFailures = [];
+  const recFail = (cat, msg) => {
+    failCounts[cat] = (failCounts[cat] || 0) + 1;
+    if (sampleFailures.length < 30) sampleFailures.push({ cat, msg });
+  };
+
+  let totalProblems = 0;
+  state.mode = 'quiz';
+  for (const r of rules) {
+    for (const d of diffs) {
+      state.rules = { basic: false, product: false, quotient: false, chain: false, combined: false, [r]: true };
+      state.difficulty = d;
+      for (let i = 0; i < N_PER_BUCKET; i++) {
+        totalProblems++;
+        const p = generateProblem();
+        if (!p || !p.correctExpr || !p.correctTex) { recFail('gen_empty', `${r}/${d}`); continue; }
+        // 1. Correct answer parses and self-checks
+        try { math.parse(p.correctExpr); } catch (e) { recFail('parse_correct', `${r}/${d}: ${p.correctExpr}`); continue; }
+        // 2. Quiz has exactly one correct option
+        const q = p.quizData;
+        const correctOpts = q.options.filter(o => o.id === q.correctOptionId);
+        if (correctOpts.length !== 1) recFail('quiz_one_correct', `${r}/${d}`);
+        // 3. No two options numerically equivalent; no distractor equals correct answer
+        const nonNone = q.options.filter(o => !o.isNone);
+        for (let a = 0; a < nonNone.length; a++) {
+          if (nonNone[a].id !== q.correctOptionId && areDerivativesEquivalent(nonNone[a].expr, p.correctExpr, p.varName)) {
+            recFail('dist_eq_correct', `${r}/${d}: ${nonNone[a].expr} == ${p.correctExpr}`);
+          }
+          for (let b = a + 1; b < nonNone.length; b++) {
+            if (areDerivativesEquivalent(nonNone[a].expr, nonNone[b].expr, p.varName)) {
+              recFail('dup_dist', `${r}/${d}: ${nonNone[a].expr} == ${nonNone[b].expr}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 200-problem Quiz Audit
+  state.mode = 'quiz';
+  state.rules = { basic: true, product: true, quotient: true, chain: true, combined: true };
+  state.difficulties = { easy: true, medium: true, hard: true, 'very hard': true };
+  let auditNone = 0, auditMistake = 0, auditFallback = 0;
+  for (let i = 0; i < 200; i++) {
+    const p = generateProblem();
+    if (p.quizData.isNoneCorrect) auditNone++;
+    auditMistake += p.quizData.mistakeCount;
+    auditFallback += p.quizData.fallbackCount;
+  }
+
+  // Interactive checks F1-F9
+  const checks = {};
+
+  // F1: Rule ID 1st miss nudge, 2nd miss reveal
+  setMode('ruleIdentification');
+  state.rules = { basic: false, product: false, quotient: false, chain: false, combined: true };
+  nextProblem();
+  selectRule('product'); handleSubmit();
+  checks.F1_miss1NudgeNoReveal = !state.waitingForNext && state.feedbackText.includes('rule-explain-detail');
+  selectRule('chain'); handleSubmit();
+  checks.F1_miss2Reveals = state.waitingForNext && state.feedbackText.includes('Combined Rules');
+
+  // F2 & F3: Header persistence + prompt outside scroll box
+  setMode('practice');
+  state.rules = { basic: false, product: false, quotient: true, chain: false, combined: true };
+  state.difficulty = 'very hard';
+  nextProblem();
+  const hdrRef = document.getElementById('app-header');
+  const hdrNoFade = hdrRef && !hdrRef.classList.contains('fade-in');
+  showHint();
+  const hdrPersisted = document.getElementById('app-header') === hdrRef;
+  const promptEl = document.querySelector('.problem-prompt');
+  const scrollEl = document.getElementById('math-display');
+  checks.F2_promptSeparate = Boolean(promptEl && scrollEl && !scrollEl.contains(promptEl));
+  checks.F2_pageHorizOverflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+  checks.F3_headerPersistentNoFade = hdrNoFade && hdrPersisted;
+
+  // F4: + C check & variable c preservation
+  const cBad = checkEquivalence('exp(y) + C', 'exp(y)', 'y');
+  const cVarOk = checkEquivalence('2*c', '2*c', 'c');
+  checks.F4_plusCRejectedWithMsg = !cBad.isCorrect && cBad.error === 'has_constant_c' && cBad.message.includes("Derivatives don't have a + C");
+  checks.F4_varCStillWorks = cVarOk.isCorrect === true;
+
+  // F6: Hint keeps streak, shows Hint 1 of N, maps Hi/Lo
+  state.rules = { basic: false, product: false, quotient: true, chain: false, combined: false };
+  state.difficulty = 'medium';
+  nextProblem();
+  state.streak = 3;
+  showHint();
+  checks.F6_hintKeepsStreak = state.streak === 3;
+  checks.F6_hintHeading = (document.querySelector('.steps-heading') || {}).textContent;
+  checks.F6_hintBtnText = (document.getElementById('hint-btn') || {}).textContent;
+  checks.F6_mappedHiLo = state.problem.hints[0].includes('\\text{Hi} =') && state.problem.hints[0].includes('\\text{Lo} =');
+
+  // F7: Timed Mode table & difficulty toggle doesn't discard problem
+  const curTex = state.problem.tex;
+  toggleDifficulty('hard');
+  checks.F7_diffToggleKeepsProblem = state.problem.tex === curTex && state.pendingSettingsNote.length > 0;
+  setMode('timeAttack');
+  checks.F7_timedBonusTableCount = document.querySelectorAll('.ta-ready-bonus-item').length;
+
+  // F8: Collapsible solution
+  setMode('practice');
+  state.rules = { basic: false, product: false, quotient: true, chain: false, combined: false };
+  nextProblem();
+  showSolution();
+  checks.F8_collapsibleDetails = Boolean(document.querySelector('.solution-details'));
+
+  // F9: Console errors
+  checks.F9_consoleErrors = window._errs;
+
+  document.getElementById('output').textContent = JSON.stringify({
+    viewportWidth: window.innerWidth,
+    totalProblems,
+    totalFailures: Object.values(failCounts).reduce((a, b) => a + b, 0),
+    failCounts,
+    sampleFailures,
+    quizAudit200: {
+      noneCorrectCount: auditNone,
+      noneCorrectPct: Number((auditNone / 2).toFixed(1)),
+      mistakeDistractors: auditMistake,
+      fallbackDistractors: auditFallback,
+      mistakePct: Number(((auditMistake / (auditMistake + auditFallback)) * 100).toFixed(1))
+    },
+    checks
+  }, null, 2);
+}, 300);
+</script>
+</body>
+</html>

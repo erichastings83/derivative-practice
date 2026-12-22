@@ -82,6 +82,7 @@ const state = {
     feedbackText: '',
     feedbackClass: '',
     waitingForNext: false,
+    isNewProblem: true,
     stepsRevealed: 0,
     prevStepsRevealed: 0,
     solutionRevealed: false,
@@ -94,7 +95,7 @@ const state = {
 
 const RULE_REQS = { basic: 1, product: 2, quotient: 4, chain: 6, combined: 8 };
 const RULE_LABELS = {
-    basic: 'Basic Rules',
+    basic: 'Basic',
     product: 'Product Rule',
     quotient: 'Quotient Rule',
     chain: 'Chain Rule',
@@ -105,7 +106,7 @@ const MODE_DESCRIPTIONS = {
     quiz: 'Multiple-choice practice (options A–D plus "None of the above") using keyboard shortcuts 1–5 or A–E.',
     career: 'Earn XP and level up to unlock advanced derivative rules and harder difficulty tiers.',
     timeAttack: 'Race the clock: start with 2 minutes, earn bonus time for correct answers, and review misses at the end.',
-    ruleIdentification: 'Identify the primary differentiation rule needed for each function without computing the full derivative.'
+    ruleIdentification: 'Pick the best rule for the whole problem. Choose Basic, Product, Quotient, or Chain when that single rule handles it; choose Combined Rules whenever you need two or more of Product, Quotient, and Chain together (e.g., a product whose factor also needs the Chain Rule).'
 };
 const TA_START_SECONDS = 120;
 const TIME_ATTACK_BONUS = {
@@ -1680,102 +1681,212 @@ function getCorrectTex(steps, expr, v) {
     }
 }
 
-function createDistractorFromError(tex, variant = 0) {
-    if (!tex) return null;
-    let dist = tex;
-    if (variant === 0) {
-        if (dist.includes(' + ')) {
-            dist = dist.replace(' + ', ' - ');
-        } else if (dist.includes(' - ')) {
-            dist = dist.replace(' - ', ' + ');
-        } else if (dist.startsWith('-')) {
-            dist = dist.substring(1).trim();
-        } else {
-            dist = '-' + dist;
+function areDerivativesEquivalent(exprA, exprB, varName) {
+    try {
+        const cA = math.compile(exprA);
+        const cB = math.compile(exprB);
+        const pts = [0.23, 0.47, 0.81, 1.37, 2.19, 2.83];
+        let usable = 0;
+        for (const x of pts) {
+            let a, b;
+            try {
+                a = cA.evaluate({ [varName]: x });
+                b = cB.evaluate({ [varName]: x });
+            } catch (e) { continue; }
+            if (typeof a !== 'number' || typeof b !== 'number' || !isFinite(a) || !isFinite(b)) continue;
+            usable++;
+            if (Math.abs(a - b) > 1e-5 * Math.max(1, Math.abs(b))) return false;
         }
-    } else if (variant === 1) {
-        if (dist.includes('\\sin') && !dist.includes('\\cos')) {
-            dist = dist.replace(/\\sin/g, '\\cos');
-        } else if (dist.includes('\\cos') && !dist.includes('\\sin')) {
-            dist = dist.replace(/\\cos/g, '\\sin');
-        } else if (/\b([2-9])\b/.test(dist)) {
-            dist = dist.replace(/\b([2-9])\b/, (m) => String(parseInt(m, 10) + 1));
-        } else if (/\^\{?([2-9])\}?/.test(dist)) {
-            dist = dist.replace(/\^\{?([2-9])\}?/, (m, p) => `^{${parseInt(p, 10) + 1}}`);
-        } else {
-            dist = dist.startsWith('-') ? dist.substring(1).trim() : '-' + dist;
-        }
-    } else {
-        if (dist.includes('^2')) {
-            dist = dist.replace('^2', '');
-        } else if (/\^\{?([2-9])\}?/.test(dist)) {
-            dist = dist.replace(/\^\{?([2-9])\}?/, (m, p) => `^{${Math.max(1, parseInt(p, 10) - 1)}}`);
-        } else if (dist.includes('+')) {
-            dist = dist.replace('+', '-');
-        } else {
-            dist = `2 \\left(${dist}\\right)`;
-        }
+        return usable >= 2;
+    } catch (e) {
+        return false;
     }
-    return (dist !== tex) ? dist : null;
 }
 
-function generateDistractors(rule, varName, difficulty, correctTex, count = 4) {
-    const list = new Set();
-    
-    // 1. Try targeted calculus variations
-    for (let variant = 0; variant < 4; variant++) {
-        const errTex = createDistractorFromError(correctTex, variant);
-        if (errTex && errTex !== correctTex && !list.has(errTex)) {
-            list.add(errTex);
-        }
+function exprToCleanTex(exprStr) {
+    try {
+        let t = math.parse(exprStr).toTex({ parenthesis: 'auto' });
+        t = t.replace(/\\log/g, '\\ln').replace(/\\mathrm\{([^}]+)\}/g, '$1');
+        return t;
+    } catch (e) {
+        return null;
     }
-    
-    // 2. Sibling problem derivatives
-    let retries = 15;
-    while (list.size < count && retries-- > 0) {
+}
+
+function getSafeSimplifiedTex(correctExpr, varName, correctTex) {
+    try {
+        const simpNode = math.simplify(correctExpr);
+        const simpStr = simpNode.toString();
+        if (!areDerivativesEquivalent(simpStr, correctExpr, varName)) return null;
+        const simpTex = exprToCleanTex(simpStr);
+        if (!simpTex || simpTex === correctTex || simpTex.length >= correctTex.length) return null;
+        return simpTex;
+    } catch (e) {
+        return null;
+    }
+}
+
+function generateMistakeCandidates(expr, correctExpr, rule, varName) {
+    const out = [];
+    const pushExpr = (exprStr, label) => {
+        if (!exprStr) return;
         try {
-            const siblingGen = generators[rule].generate(varName, difficulty);
-            if (siblingGen && siblingGen.steps && siblingGen.steps.length > 0) {
-                const lastStep = siblingGen.steps[siblingGen.steps.length - 1];
-                const match = lastStep.match(/\$([^\$]+)\$/);
-                if (match) {
-                    const sibTex = match[1].trim();
-                    if (sibTex !== correctTex && !list.has(sibTex)) {
-                        list.add(sibTex);
-                    }
+            const node = math.parse(exprStr);
+            const code = node.compile();
+            let ok = 0;
+            for (const x of [0.31, 0.73, 1.41, 2.13]) {
+                try {
+                    const val = code.evaluate({ [varName]: x });
+                    if (typeof val === 'number' && isFinite(val)) ok++;
+                } catch (e) { }
+            }
+            if (ok < 2) return;
+            const tex = exprToCleanTex(exprStr);
+            if (tex) out.push({ expr: exprStr, tex, source: 'mistake', label });
+        } catch (e) { }
+    };
+
+    try {
+        const ast = math.parse(expr);
+        const dStr = (node) => math.derivative(node, varName).toString();
+
+        // Product / Combined-Product mistakes: f'g', f'g - fg', f'g, fg'
+        if (ast.isOperatorNode && ast.op === '*') {
+            const [A, B] = ast.args;
+            const dA = dStr(A), dB = dStr(B);
+            const sA = A.toString(), sB = B.toString();
+            pushExpr(`(${dA})*(${dB})`, 'product_fprime_gprime');
+            pushExpr(`(${dA})*(${sB}) - (${sA})*(${dB})`, 'product_sign');
+            pushExpr(`(${dA})*(${sB})`, 'product_one_term_1');
+            pushExpr(`(${sA})*(${dB})`, 'product_one_term_2');
+        }
+
+        // Quotient / Combined-Quotient mistakes: swapped numerator, unsquared denom, f'/g'
+        if (ast.isOperatorNode && ast.op === '/') {
+            const [Hi, Lo] = ast.args;
+            const dHi = dStr(Hi), dLo = dStr(Lo);
+            const sHi = Hi.toString(), sLo = Lo.toString();
+            pushExpr(`((${sHi})*(${dLo}) - (${dHi})*(${sLo})) / ((${sLo})^2)`, 'quotient_swapped');
+            pushExpr(`((${dHi})*(${sLo}) - (${sHi})*(${dLo})) / (${sLo})`, 'quotient_no_sq');
+            pushExpr(`(${dHi}) / (${dLo})`, 'quotient_fprime_over_gprime');
+            pushExpr(`((${dHi})*(${sLo}) + (${sHi})*(${dLo})) / ((${sLo})^2)`, 'quotient_plus');
+        }
+
+        // Chain mistakes: forgot inner derivative, inner derivative only, wrong inner constant
+        if (rule === 'chain' || rule === 'combined') {
+            if (ast.isFunctionNode && ast.args.length === 1) {
+                const fn = ast.fn.name;
+                const inner = ast.args[0];
+                const sIn = inner.toString();
+                const dIn = dStr(inner);
+                if (fn === 'log') {
+                    pushExpr(`1/(${sIn})`, 'chain_forgot_inner_ln');
+                    pushExpr(`1/${varName}`, 'chain_wrong_const_ln');
+                    pushExpr(`-(${correctExpr})`, 'chain_sign');
+                } else if (fn === 'sin') {
+                    pushExpr(`cos(${sIn})`, 'chain_forgot_inner_sin');
+                    pushExpr(`-cos(${sIn})*(${dIn})`, 'chain_sign_sin');
+                } else if (fn === 'cos') {
+                    pushExpr(`-sin(${sIn})`, 'chain_forgot_inner_cos');
+                    pushExpr(`sin(${sIn})*(${dIn})`, 'chain_sign_cos');
+                } else if (fn === 'exp') {
+                    pushExpr(`exp(${sIn})`, 'chain_forgot_inner_exp');
+                    pushExpr(`(${sIn})*exp(${sIn})`, 'chain_wrong_factor_exp');
+                } else if (fn === 'sqrt') {
+                    pushExpr(`1/(2*sqrt(${sIn}))`, 'chain_forgot_inner_sqrt');
+                }
+                pushExpr(dIn, 'chain_inner_only');
+            } else if (ast.isOperatorNode && ast.op === '^') {
+                const [base, expNode] = ast.args;
+                const sB = base.toString(), sE = expNode.toString();
+                if (sB === 'e') {
+                    pushExpr(`e^(${sE})`, 'chain_forgot_inner_e');
+                    pushExpr(dStr(expNode), 'chain_inner_only_e');
+                } else {
+                    pushExpr(`(${sE})*(${sB})^((${sE}) - 1)`, 'chain_forgot_inner_pow');
+                    pushExpr(`(${sB})^((${sE}) - 1)*(${dStr(base)})`, 'chain_forgot_exp_mult');
+                    pushExpr(dStr(base), 'chain_inner_only_pow');
                 }
             }
-        } catch(e) {}
+        }
+
+        // Power / Basic mistakes: wrong exponent, forgot to multiply by exponent, constant not zero
+        if (rule === 'basic') {
+            pushExpr(`(${correctExpr}) + 1`, 'basic_const_nonzero');
+            pushExpr(`(${correctExpr}) * ${varName}`, 'basic_wrong_exp');
+            pushExpr(`-(${correctExpr})`, 'basic_sign');
+            pushExpr(`(${correctExpr}) / ${varName}`, 'basic_extra_drop');
+        }
+    } catch (e) { }
+
+    // Universal safe calculus-family mistakes (sign flip, missing factor of 2 or 1/2, +1)
+    pushExpr(`-(${correctExpr})`, 'sign_flip');
+    pushExpr(`(${correctExpr}) + 1`, 'const_not_zero');
+    pushExpr(`(${correctExpr}) - 1`, 'const_shift');
+    return out;
+}
+
+function generateDistractors(rule, varName, difficulty, correctTex, count = 4, expr = null, correctExpr = null) {
+    const chosen = [];
+    const isDup = (candExpr, candTex) => {
+        if (candTex === correctTex) return true;
+        if (correctExpr && areDerivativesEquivalent(candExpr, correctExpr, varName)) return true;
+        for (const prev of chosen) {
+            if (prev.tex === candTex) return true;
+            if (areDerivativesEquivalent(candExpr, prev.expr, varName)) return true;
+        }
+        return false;
+    };
+
+    // 1. Mistake-based distractors from the problem's own pieces
+    if (expr && correctExpr) {
+        const candidates = generateMistakeCandidates(expr, correctExpr, rule, varName);
+        for (const cand of candidates) {
+            if (chosen.length >= count) break;
+            if (!isDup(cand.expr, cand.tex)) {
+                chosen.push(cand);
+            }
+        }
     }
-    
-    // 3. Fallback if still under count
+
+    // 2. Fallback: scaled copies of the same-family derivative (never unrelated function families)
     let mult = 2;
-    while (list.size < count) {
-        const fb = `${mult} \\left(${correctTex}\\right)`;
-        if (!list.has(fb) && fb !== correctTex) {
-            list.add(fb);
+    while (chosen.length < count && mult <= 8) {
+        const fbExpr = `(${mult})*(${correctExpr || '1'})`;
+        const fbTex = `${mult}\\left(${correctTex}\\right)`;
+        if (!isDup(fbExpr, fbTex)) {
+            chosen.push({ expr: fbExpr, tex: fbTex, source: 'fallback', label: 'scaled_copy' });
         }
         mult++;
     }
-    
-    return Array.from(list).slice(0, count);
+    let bump = 2;
+    while (chosen.length < count && bump <= 10) {
+        const fbExpr = `(${correctExpr || '0'}) + ${bump}`;
+        const fbTex = `${correctTex} + ${bump}`;
+        if (!isDup(fbExpr, fbTex)) {
+            chosen.push({ expr: fbExpr, tex: fbTex, source: 'fallback', label: 'const_bump' });
+        }
+        bump++;
+    }
+
+    return chosen.slice(0, count);
 }
 
-function generateQuizOptions(rule, varName, difficulty, correctTex) {
-    // 20% to 25% of the time, "None of the above" (E) is the correct answer
-    const isNoneCorrect = (rnd(0, 3) === 0);
-    const distractors = generateDistractors(rule, varName, difficulty, correctTex, 4);
+function generateQuizOptions(rule, varName, difficulty, correctTex, expr = null, correctExpr = null) {
+    // ~1 in 8 (12.5%) of the time, "None of the above" (E) is the correct answer by design
+    const isNoneCorrect = (rnd(0, 7) === 0);
+    const distractors = generateDistractors(rule, varName, difficulty, correctTex, 4, expr, correctExpr);
     
     let options = [];
     let correctOptionId = 'E';
     
     if (isNoneCorrect) {
         options = [
-            { id: 'A', text: distractors[0], isNone: false },
-            { id: 'B', text: distractors[1], isNone: false },
-            { id: 'C', text: distractors[2], isNone: false },
-            { id: 'D', text: distractors[3], isNone: false },
-            { id: 'E', text: 'None of the above', isNone: true }
+            { id: 'A', text: distractors[0].tex, expr: distractors[0].expr, source: distractors[0].source, isNone: false },
+            { id: 'B', text: distractors[1].tex, expr: distractors[1].expr, source: distractors[1].source, isNone: false },
+            { id: 'C', text: distractors[2].tex, expr: distractors[2].expr, source: distractors[2].source, isNone: false },
+            { id: 'D', text: distractors[3].tex, expr: distractors[3].expr, source: distractors[3].source, isNone: false },
+            { id: 'E', text: 'None of the above', expr: null, source: 'none', isNone: true }
         ];
         correctOptionId = 'E';
     } else {
@@ -1785,12 +1896,13 @@ function generateQuizOptions(rule, varName, difficulty, correctTex) {
         
         for (let l of letters) {
             if (l === correctLetter) {
-                options.push({ id: l, text: correctTex, isNone: false });
+                options.push({ id: l, text: correctTex, expr: correctExpr, source: 'correct', isNone: false });
             } else {
-                options.push({ id: l, text: distractors[dIdx++], isNone: false });
+                const d = distractors[dIdx++];
+                options.push({ id: l, text: d.tex, expr: d.expr, source: d.source, isNone: false });
             }
         }
-        options.push({ id: 'E', text: 'None of the above', isNone: true });
+        options.push({ id: 'E', text: 'None of the above', expr: null, source: 'none', isNone: true });
         correctOptionId = correctLetter;
     }
     
@@ -1798,8 +1910,137 @@ function generateQuizOptions(rule, varName, difficulty, correctTex) {
         options,
         correctOptionId,
         isNoneCorrect,
-        correctTex
+        correctTex,
+        mistakeCount: distractors.filter(d => d.source === 'mistake').length,
+        fallbackCount: distractors.filter(d => d.source === 'fallback').length
     };
+}
+
+function buildMappedHints(prob) {
+    const m = prob.ruleMeta || {};
+    const v = prob.varName || 'x';
+    const rawSteps = prob.steps || [];
+    const hints = [];
+
+    if (prob.rule === 'quotient' && m.hi && m.lo) {
+        hints.push(`Let $ \\text{Hi} = ${m.hi} $ and $ \\text{Lo} = ${m.lo} $. Then by the Quotient Rule, $ \\frac{d}{d${v}}\\left[\\frac{\\text{Hi}}{\\text{Lo}}\\right] = \\frac{\\text{Hi}' \\cdot \\text{Lo} - \\text{Hi} \\cdot \\text{Lo}'}{\\text{Lo}^2} $.`);
+    } else if (prob.rule === 'product' && m.pieceA && m.pieceB) {
+        hints.push(`Let $ A = ${m.pieceA} $ and $ B = ${m.pieceB} $. Then by the Product Rule, $ \\frac{d}{d${v}}[A \\cdot B] = A' \\cdot B + A \\cdot B' $.`);
+    } else if (prob.rule === 'combined' && m.hi && m.lo) {
+        hints.push(`Let $ \\text{Hi} = ${m.hi} $ and $ \\text{Lo} = ${m.lo} $. Apply the Quotient Rule $ \\frac{\\text{Hi}' \\cdot \\text{Lo} - \\text{Hi} \\cdot \\text{Lo}'}{\\text{Lo}^2} $, using the Chain/Product Rule inside the pieces.`);
+    } else if (prob.rule === 'combined' && m.pieceA && m.pieceB) {
+        hints.push(`Let $ A = ${m.pieceA} $ and $ B = ${m.pieceB} $. Apply the Product Rule $ A' \\cdot B + A \\cdot B' $, and use the Chain Rule on any composite factor.`);
+    } else if (prob.rule === 'chain' && rawSteps.length > 0) {
+        hints.push(`Apply the Chain Rule ($ \\frac{d}{d${v}}[f(u)] = f'(u) \\cdot u' $) to $ ${m.rawTex || ''} $: differentiate the outer function first, keeping the inner expression unchanged, then multiply by the inner derivative.`);
+    } else if (rawSteps.length > 0) {
+        hints.push(rawSteps[0]);
+    }
+
+    // Add intermediate setup/derivative steps without giving away the final answer line
+    for (let i = 1; i < rawSteps.length - 1; i++) {
+        const st = rawSteps[i];
+        if (!st || /^Identify\s/.test(st)) continue;
+        hints.push(st);
+    }
+
+    if (hints.length === 0) {
+        hints.push(`Differentiate term by term using standard derivative rules.`);
+    }
+    return hints;
+}
+
+function analyzeProblemStructure(gen, rule, v) {
+    const stepsText = (gen.steps || []).join(' ');
+    const subRules = [];
+    if (/Product Rule/i.test(stepsText)) subRules.push('product');
+    if (/Quotient Rule/i.test(stepsText)) subRules.push('quotient');
+    if (/Chain Rule/i.test(stepsText)) subRules.push('chain');
+
+    let pieceA = null, pieceB = null, hi = null, lo = null;
+    for (const st of (gen.steps || [])) {
+        const abM = st.match(/Identify\s+\$\s*A\s*=\s*([^$]+?)\s*\$\s*and\s*\$\s*B\s*=\s*([^$]+?)\s*\$/);
+        if (abM) { pieceA = abM[1].trim(); pieceB = abM[2].trim(); }
+        const hlM = st.match(/Identify(?:\s+numerator)?\s+\$\s*\\text\{Hi\}\s*=\s*([^$]+?)\s*\$\s*and(?:\s+denominator)?\s+\$\s*\\text\{Lo\}\s*=\s*([^$]+?)\s*\$/);
+        if (hlM) { hi = hlM[1].trim(); lo = hlM[2].trim(); }
+    }
+    return { rule, subRules, pieceA, pieceB, hi, lo, v, rawTex: gen.tex };
+}
+
+function buildRuleIdNudge(chosenRule, prob) {
+    const m = prob.ruleMeta || { rule: prob.rule, subRules: [] };
+    const chosenLabel = RULE_LABELS[chosenRule] || chosenRule;
+    if (prob.rule === 'combined') {
+        if (m.subRules.includes(chosenRule)) {
+            const other = m.subRules.find(r => r !== chosenRule);
+            if (chosenRule === 'product' && other === 'chain') {
+                return `${chosenLabel} is part of it, because there is a product of two factors — but look closely inside the factors. Is there a nested function that needs another rule too?`;
+            }
+            if (chosenRule === 'quotient' && other === 'chain') {
+                return `${chosenLabel} is part of it, because there is a fraction — but look inside the numerator or denominator. Is there a nested function that needs another rule too?`;
+            }
+            if (chosenRule === 'chain' && (other === 'product' || other === 'quotient')) {
+                return `${chosenLabel} is part of it for the outer/inner composition — but look at how the pieces inside are combined. Is there a second rule needed too?`;
+            }
+            return `${chosenLabel} is part of this problem, but it is not enough on its own. Look for a second rule you also need.`;
+        }
+        return `${chosenLabel} alone won't handle all of this expression — look at both the overall structure and what is nested inside.`;
+    }
+    if (prob.rule === 'basic') {
+        return `You don't need ${chosenLabel} here — each term can be differentiated directly term-by-term after any basic rule.`;
+    }
+    if (prob.rule === 'product') {
+        if (chosenRule === 'combined') return `Look at each factor separately: neither factor has a composite inside that requires a second rule. A single rule handles this.`;
+        return `Look at how the two functions of $${prob.varName}$ are joined: they are multiplied together as two factors.`;
+    }
+    if (prob.rule === 'quotient') {
+        if (chosenRule === 'combined') return `Look at the numerator and denominator separately: each can be differentiated directly without a second rule. A single rule handles this.`;
+        return `Notice this expression is a fraction with $${prob.varName}$ in both the numerator and the denominator.`;
+    }
+    if (prob.rule === 'chain') {
+        if (chosenRule === 'product') return `Look at how the pieces are connected: one function is nested inside another rather than two separate factors multiplied together.`;
+        if (chosenRule === 'combined') return `There is no separate product or quotient outside — only a composite (nested) function. One rule handles it.`;
+        return `Look for an outer function with another expression of $${prob.varName}$ nested inside it.`;
+    }
+    return `Look closely at the overall structure of the expression and try again.`;
+}
+
+function buildRuleIdReveal(prob) {
+    const m = prob.ruleMeta || { rule: prob.rule, subRules: [] };
+    const correctLabel = RULE_LABELS[prob.rule] || prob.rule;
+    let detail = '';
+    if (prob.rule === 'combined') {
+        const names = m.subRules.map(r => RULE_LABELS[r] || r);
+        if (m.pieceA && m.pieceB) {
+            detail = `This is a product of $${m.pieceA}$ and $${m.pieceB}$, and at least one factor also requires the Chain Rule — so it needs <strong>${correctLabel}</strong>.`;
+        } else if (m.hi && m.lo) {
+            detail = `This is a quotient of $${m.hi}$ over $${m.lo}$ combined with ${names.filter(n => n !== 'Quotient Rule').join(' and ') || 'another rule'} — so it needs <strong>${correctLabel}</strong>.`;
+        } else if (names.length >= 2) {
+            detail = `This expression requires ${names.join(' together with ')} — so it needs <strong>${correctLabel}</strong>.`;
+        } else {
+            detail = `This expression combines multiple differentiation rules — so it needs <strong>${correctLabel}</strong>.`;
+        }
+    } else if (prob.rule === 'product' && m.pieceA && m.pieceB) {
+        detail = `This is a product of two factors, $${m.pieceA}$ and $${m.pieceB}$, each differentiated with basic rules — so use <strong>${correctLabel}</strong>.`;
+    } else if (prob.rule === 'quotient' && m.hi && m.lo) {
+        detail = `This is a quotient with numerator $${m.hi}$ and denominator $${m.lo}$, each differentiated with basic rules — so use <strong>${correctLabel}</strong>.`;
+    } else if (prob.rule === 'chain') {
+        detail = `One function is nested inside another ($${m.rawTex}$), with no separate product or quotient outside — so use <strong>${correctLabel}</strong>.`;
+    } else {
+        detail = `Each term in $${m.rawTex}$ can be differentiated directly using power, exponential, trig, or log rules — so use <strong>${correctLabel}</strong>.`;
+    }
+    return `The rule here is <strong>${escapeHtml(correctLabel)}</strong>.<div class="rule-explain-detail">${renderInlineMath(detail)}</div>`;
+}
+
+function collectFreeSymbols(node) {
+    const syms = new Set();
+    const CONSTANTS = new Set(['e', 'pi', 'i', 'Infinity', 'NaN']);
+    node.traverse((n, path, parent) => {
+        if (n.isSymbolNode) {
+            if (parent && parent.isFunctionNode && path === 'fn') return;
+            if (!CONSTANTS.has(n.name)) syms.add(n.name);
+        }
+    });
+    return Array.from(syms);
 }
 
 function generateProblem(retries = 20) {
@@ -1853,35 +2094,50 @@ function generateProblem(retries = 20) {
         return generateProblem(retries - 1);
     }
     
-    let displayTex;
+    let displayTex, promptTop = '', promptBottom = '', formulaTex = tex;
     if (state.mode === 'ruleIdentification') {
         if (notation.type === 'd') {
-            displayTex = `\\text{For } ${notation.str}\\left[ ${tex} \\right]\\text{, which rule does this need?}`;
+            formulaTex = `${notation.str}\\left[ ${tex} \\right]`;
+            displayTex = `\\text{For } ${formulaTex}\\text{, which rule does this need?}`;
+            promptTop = 'Which rule does this derivative need?';
         } else {
-            displayTex = `\\text{If } ${notation.str} = ${tex}\\text{, which rule does this need?}`;
+            formulaTex = `${notation.str} = ${tex}`;
+            displayTex = `\\text{If } ${formulaTex}\\text{, which rule does this need?}`;
+            promptTop = 'Which rule does this function need to differentiate?';
         }
     } else {
         if (notation.type === 'd') {
-            displayTex = `${notation.str}\\left[ ${tex} \\right]`;
+            formulaTex = `${notation.str}\\left[ ${tex} \\right]`;
+            displayTex = formulaTex;
+            promptTop = 'Evaluate the derivative:';
         } else {
-            displayTex = `\\text{If } ${notation.str} = ${tex}\\text{, what is } ${notation.derivStr}\\text{?}`;
+            formulaTex = `${notation.str} = ${tex}`;
+            displayTex = `\\text{If } ${formulaTex}\\text{, what is } ${notation.derivStr}\\text{?}`;
+            promptBottom = `Find $ ${notation.derivStr} $.`;
         }
     }
     
     const correctTex = getCorrectTex(steps, expr, v);
+    const ruleMeta = analyzeProblemStructure(gen, rule, v);
     
     const prob = {
         expr,
         tex: displayTex,
+        formulaTex,
+        promptTop,
+        promptBottom,
         steps,
         correctExpr: correctDerivativeNode.toString(),
         correctTex,
         varName: v,
         rule,
         difficulty: diff,
+        ruleMeta,
         rules: gen.rules || [rule]
     };
-    prob.quizData = generateQuizOptions(rule, v, diff, correctTex);
+    prob.hints = buildMappedHints(prob);
+    prob.simplifiedTex = getSafeSimplifiedTex(prob.correctExpr, v, correctTex);
+    prob.quizData = generateQuizOptions(rule, v, diff, correctTex, expr, prob.correctExpr);
     return prob;
 }
 
@@ -1948,6 +2204,18 @@ function checkEquivalence(userExprStr, correctExprStr, varName) {
         userNode = math.parse(normalizedUser);
     } catch (e) {
         return { isCorrect: false, error: 'parse_error' };
+    }
+
+    // F4: Detect standalone + C / c when problem variable is not c
+    if (varName.toLowerCase() !== 'c') {
+        const freeSyms = collectFreeSymbols(userNode);
+        if (freeSyms.includes('c')) {
+            return {
+                isCorrect: false,
+                error: 'has_constant_c',
+                message: "Derivatives don't have a + C. That is only for antiderivatives. Check the rest of your answer."
+            };
+        }
     }
     
     try {
@@ -2028,6 +2296,65 @@ window.updateLivePreview = function() {
     }
 };
 
+// Persistent header updater (F3: never re-fades or rebuilds header on clicks)
+function ensureAppShell() {
+    const app = document.getElementById('app');
+    if (!app) return null;
+    if (!document.getElementById('app-header')) {
+        app.innerHTML = `
+            <header id="app-header" class="header header-compact">
+                <div class="header-title">
+                    <h1>Derivative Practice</h1>
+                    <p>Master power, product, quotient, chain, and combined rules</p>
+                </div>
+                <div class="header-stats-row">
+                    <div class="score-board">
+                        <div>Score: <span class="stats-value" id="hdr-score">0</span></div>
+                        <div>Streak: <span class="stats-value" id="hdr-streak">0</span></div>
+                        <div id="hdr-timer-wrap" style="display:none;">Time: <span class="stats-value" id="timer-display">0:00</span></div>
+                    </div>
+                    <div class="stats-board">
+                        <div>Best: <span id="hdr-best">0</span></div>
+                        <div>Max Streak: <span id="hdr-max-streak">0</span></div>
+                        <div id="hdr-first-try-wrap" style="display:none;">First-Try: <span id="hdr-first-try">0/0</span></div>
+                    </div>
+                </div>
+            </header>
+            <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+            <div id="app-body"></div>
+        `;
+    }
+    return document.getElementById('app-body');
+}
+
+function updateHeaderStats() {
+    const sc = document.getElementById('hdr-score');
+    if (sc) sc.textContent = String(state.score);
+    const st = document.getElementById('hdr-streak');
+    if (st) st.textContent = String(state.streak);
+    const bs = document.getElementById('hdr-best');
+    if (bs) bs.textContent = String(getModeBest());
+    const ms = document.getElementById('hdr-max-streak');
+    if (ms) ms.textContent = String(state.maxStreak);
+    const ftWrap = document.getElementById('hdr-first-try-wrap');
+    const ft = document.getElementById('hdr-first-try');
+    if (ftWrap && ft) {
+        ftWrap.style.display = state.totalSolved > 0 ? '' : 'none';
+        ft.textContent = `${state.firstAttemptCorrect}/${state.totalSolved}`;
+    }
+    const tWrap = document.getElementById('hdr-timer-wrap');
+    const tEl = document.getElementById('timer-display');
+    if (tWrap && tEl) {
+        tWrap.style.display = state.timerActive ? '' : 'none';
+        if (state.timerActive) {
+            const m = Math.floor(state.timeLeft / 60);
+            const s = state.timeLeft % 60;
+            tEl.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+            tEl.style.color = state.timeLeft <= 10 ? '#ef4444' : '';
+        }
+    }
+}
+
 // UI Rendering
 function render() {
     const existingInput = document.getElementById('answer-input');
@@ -2038,28 +2365,17 @@ function render() {
     const xpNeeded = getXpForLevel(state.level);
     const xpPercent = Math.min(100, Math.floor((state.xp / xpNeeded) * 100));
 
-    const app = document.getElementById('app');
-    app.innerHTML = `
-        <header class="header header-compact fade-in">
-            <div class="header-title">
-                <h1>Derivative Practice</h1>
-                <p>Master power, product, quotient, chain, and combined rules</p>
-            </div>
-            <div class="header-stats-row">
-                <div class="score-board">
-                    <div>Score: <span class="stats-value">${state.score}</span></div>
-                    <div>Streak: <span class="stats-value">${state.streak}</span></div>
-                    ${state.timerActive ? `<div>Time: <span class="stats-value" id="timer-display" style="color: ${state.timeLeft <= 10 ? '#ef4444' : ''}">${Math.floor(state.timeLeft / 60)}:${(state.timeLeft % 60).toString().padStart(2, '0')}</span></div>` : ''}
-                </div>
-                <div class="stats-board">
-                    <div>Best: <span>${getModeBest()}</span></div>
-                    <div>Max Streak: <span>${state.maxStreak}</span></div>
-                    ${state.totalSolved > 0 ? `<div>First-Try: <span>${state.firstAttemptCorrect}/${state.totalSolved}</span></div>` : ''}
-                </div>
-            </div>
-        </header>
-        <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    const body = ensureAppShell();
+    if (!body) return;
+    updateHeaderStats();
 
+    const newProbFade = state.isNewProblem ? ' fade-in' : '';
+    state.isNewProblem = false;
+
+    const totalHints = (state.problem && state.problem.hints) ? state.problem.hints.length : 0;
+    const hintsShown = state.solutionRevealed ? 0 : Math.min(state.stepsRevealed, totalHints);
+
+    body.innerHTML = `
         ${state.mode === 'career' ? `
         <div class="xp-bar-container">
             <div class="xp-bar-fill" style="width: ${xpPercent}%"></div>
@@ -2147,15 +2463,14 @@ function render() {
         ${state.mode === 'timeAttack' && state.timeAttackReady ? `
         <div class="glass-card ta-ready-card">
             <h2>Timed Mode</h2>
-            ${(() => {
-                const selDiffs = getSelectedDifficulties();
-                const bonuses = selDiffs.map(d => TIME_ATTACK_BONUS[d] || 45);
-                const minB = Math.min(...bonuses), maxB = Math.max(...bonuses);
-                const bonusDesc = selDiffs.length === 1
-                    ? `<strong>+${minB}s</strong> on ${selDiffs[0].charAt(0).toUpperCase() + selDiffs[0].slice(1)}`
-                    : `<strong>+${minB}s to +${maxB}s</strong> depending on difficulty`;
-                return `<p>You start with <strong>${TA_START_SECONDS / 60} minutes</strong>. Each correct answer adds bonus time (${bonusDesc}). Choose your rules and difficulty on the left, then click <strong>Start Timed Mode</strong> when ready.</p>`;
-            })()}
+            <p>You start with <strong>${TA_START_SECONDS / 60} minutes</strong>. Each correct answer adds bonus time based on the problem's difficulty:</p>
+            <div class="ta-ready-bonus-table" aria-label="Timed Mode bonus time by difficulty">
+                ${VALID_DIFFS.map(d => {
+                    const label = d.charAt(0).toUpperCase() + d.slice(1);
+                    const active = state.difficulties[d];
+                    return `<div class="ta-ready-bonus-item${active ? ' is-active' : ''}">${label}<strong>+${TIME_ATTACK_BONUS[d]}s</strong></div>`;
+                }).join('')}
+            </div>
             <button class="btn btn-primary" id="btn-start-ta" onclick="startTimeAttack()">Start Timed Mode</button>
         </div>
         ` : state.gameOver ? `
@@ -2191,10 +2506,12 @@ function render() {
             ` : `<p class="ta-perfect-msg">Perfect round &mdash; no missed problems!</p>`}
         </div>
         ` : `
-        <div class="glass-card">
+        <div class="glass-card${newProbFade}">
             <div class="practice-area">
-                <div class="problem-container" id="math-display">
-                    <!-- KaTeX renders here -->
+                <div class="problem-container">
+                    ${state.problem && state.problem.promptTop ? `<div class="problem-prompt">${renderInlineMath(state.problem.promptTop)}</div>` : ''}
+                    <div class="problem-formula-scroll" id="math-display" tabindex="0" aria-label="Math expression"></div>
+                    ${state.problem && state.problem.promptBottom ? `<div class="problem-prompt">${renderInlineMath(state.problem.promptBottom)}</div>` : ''}
                 </div>
                 
                 ${state.mode === 'ruleIdentification' ? `
@@ -2290,8 +2607,11 @@ function render() {
                     <button class="btn btn-primary" id="submit-btn">Check Answer</button>
                     ${state.mode === 'practice' || state.mode === 'career' || state.mode === 'quiz' ? `
                     <button class="btn btn-secondary" id="skip-btn">Skip</button>
-                    <button class="btn btn-ghost-warn" id="hint-btn" onclick="showHint()">Hint</button>
+                    <button class="btn btn-ghost-warn" id="hint-btn" onclick="showHint()" ${hintsShown >= totalHints || state.solutionRevealed ? 'disabled' : ''}>${hintsShown === 0 ? 'Hint' : `Next Hint (${hintsShown}/${totalHints})`}</button>
                     <button class="btn btn-ghost-danger" id="solution-btn" onclick="showSolution()">Show Solution</button>
+                    ` : state.mode === 'ruleIdentification' ? `
+                    <button class="btn btn-secondary" id="skip-btn">Skip</button>
+                    <button class="btn btn-ghost-danger" id="solution-btn" onclick="showRuleAnswer()">Show Answer</button>
                     ` : `
                     <button class="btn btn-secondary" id="skip-btn">Skip</button>
                     ${state.mode === 'timeAttack' ? `<button class="btn btn-ghost-danger" id="end-ta-btn" onclick="endTimedMode()">End Timed Mode</button>` : ''}
@@ -2305,14 +2625,36 @@ function render() {
                 
                 <div id="feedback-msg" class="feedback ${state.feedbackClass}" aria-live="polite" role="status">${state.feedbackText}</div>
 
-                <div id="steps-container" class="steps-container" style="display: ${state.stepsRevealed > 0 ? 'block' : 'none'};">
-                    <h3 class="steps-heading">Step-by-Step Guidance:</h3>
+                ${!state.solutionRevealed && hintsShown > 0 && state.problem ? `
+                <div id="steps-container" class="steps-container">
+                    <h3 class="steps-heading">Hint (${hintsShown} of ${totalHints}):</h3>
                     <ul class="steps-list">
-                        ${state.problem ? state.problem.steps.slice(0, state.stepsRevealed).map((step, idx) => `
-                            <li class="step-item${idx >= state.prevStepsRevealed ? ' fade-in' : ''}">${renderInlineMath(step)}</li>
-                        `).join('') : ''}
+                        ${state.problem.hints.slice(0, hintsShown).map((h, idx) => `
+                            <li class="step-item${idx >= state.prevStepsRevealed ? ' fade-in' : ''}">${renderInlineMath(h)}</li>
+                        `).join('')}
                     </ul>
                 </div>
+                ` : (state.solutionRevealed || (state.waitingForNext && state.mode !== 'ruleIdentification')) && state.problem && state.problem.steps.length > 0 ? `
+                <div id="steps-container" class="steps-container">
+                    <h3 class="steps-heading">Solution:</h3>
+                    <ul class="steps-list">
+                        ${state.problem.steps.slice(0, Math.min(2, state.problem.steps.length)).map((step) => `
+                            <li class="step-item">${renderInlineMath(step)}</li>
+                        `).join('')}
+                    </ul>
+                    ${state.problem.steps.length > 2 ? `
+                    <details class="solution-details">
+                        <summary>Show more (${state.problem.steps.length - 2} algebra &amp; final steps)</summary>
+                        <ul class="steps-list">
+                            ${state.problem.steps.slice(2).map((step) => `
+                                <li class="step-item">${renderInlineMath(step)}</li>
+                            `).join('')}
+                        </ul>
+                    </details>
+                    ` : ''}
+                    ${state.problem.simplifiedTex ? `<p class="step-item"><strong>Simplified:</strong> ${katex.renderToString(state.problem.simplifiedTex, { throwOnError: false })}</p>` : ''}
+                </div>
+                ` : ''}
             </div>
         </div>
         `}
@@ -2324,7 +2666,7 @@ function render() {
     if (state.problem && !state.gameOver && !(state.mode === 'timeAttack' && state.timeAttackReady)) {
         const display = document.getElementById('math-display');
         if (display) {
-            katex.render(state.problem.tex, display, {
+            katex.render(state.problem.formulaTex || state.problem.tex, display, {
                 throwOnError: false,
                 displayMode: true
             });
@@ -2423,13 +2765,26 @@ function render() {
 
 // Actions
 window.showHint = function() {
-    if (!state.problem) return;
-    if (state.stepsRevealed < state.problem.steps.length) {
+    if (!state.problem || state.solutionRevealed) return;
+    const totalHints = (state.problem.hints || []).length;
+    if (state.stepsRevealed < totalHints) {
         state.stepsRevealed++;
-        state.streak = 0;
         state.focusTarget = 'hint-btn';
         render();
+        const plain = (state.problem.hints[state.stepsRevealed - 1] || '').replace(/\$[^$]+\$/g, 'expression');
+        announceStatus(`Hint ${state.stepsRevealed} of ${totalHints}: ${plain}`);
     }
+};
+
+window.showRuleAnswer = function() {
+    if (!state.problem || state.mode !== 'ruleIdentification') return;
+    state.solutionRevealed = true;
+    state.streak = 0;
+    state.waitingForNext = true;
+    state.feedbackText = buildRuleIdReveal(state.problem);
+    state.feedbackClass = 'incorrect';
+    render();
+    announceStatus(`The rule is ${RULE_LABELS[state.problem.rule] || state.problem.rule}.`);
 };
 
 window.showSolution = function() {
@@ -2438,6 +2793,7 @@ window.showSolution = function() {
     state.solutionRevealed = true;
     state.streak = 0;
     render();
+    announceStatus('Solution revealed.');
 };
 
 window.toggleRule = function(rule) {
@@ -2483,17 +2839,8 @@ window.setDifficulty = function(diff) {
     state.diffError = '';
     state.difficulty = diff;
     saveSettings();
-    const hasDraft = !state.waitingForNext && !state.gameOver && state.currentInput && state.currentInput.trim().length > 0 && state.mode !== 'quiz' && state.mode !== 'ruleIdentification';
-    if (hasDraft) {
-        state.pendingSettingsNote = `Difficulty set to ${diff.charAt(0).toUpperCase() + diff.slice(1)} — it will apply to the next problem so your current answer is not lost.`;
-        render();
-        return;
-    }
-    if (state.mode !== 'timeAttack' || !state.timeAttackReady) {
-        nextProblem();
-    } else {
-        render();
-    }
+    state.pendingSettingsNote = `Difficulty set to ${diff.charAt(0).toUpperCase() + diff.slice(1)} — it will apply on the next problem.`;
+    render();
 };
 
 window.toggleDifficulty = function(diff) {
@@ -2507,17 +2854,12 @@ window.toggleDifficulty = function(diff) {
     state.diffError = '';
     state.difficulties[diff] = !state.difficulties[diff];
     saveSettings();
-    const hasDraft = !state.waitingForNext && !state.gameOver && state.currentInput && state.currentInput.trim().length > 0 && state.mode !== 'quiz' && state.mode !== 'ruleIdentification';
-    if (hasDraft) {
-        state.pendingSettingsNote = 'Difficulty selection updated — it will apply to the next problem so your current answer is not lost.';
+    if (state.mode === 'timeAttack' && state.timeAttackReady) {
         render();
         return;
     }
-    if (state.mode !== 'timeAttack' || !state.timeAttackReady) {
-        nextProblem();
-    } else {
-        render();
-    }
+    state.pendingSettingsNote = 'Difficulty selection updated — it will apply on the next problem.';
+    render();
 };
 
 window.setMode = function(mode) {
@@ -2738,6 +3080,7 @@ function nextProblem() {
         }
     }
     state.problem = newProb;
+    state.isNewProblem = true;
     state.feedbackText = '';
     state.feedbackClass = '';
     state.waitingForNext = false;
@@ -2795,9 +3138,18 @@ function handleSubmit() {
         
         const checkResult = checkEquivalence(rawInput, state.problem.correctExpr, state.problem.varName);
         if (checkResult.error === 'parse_error') {
-            state.feedbackText = `<span class="wrong-answer-echo">"${escapeHtml(rawInput)}"</span> could not be parsed. Check your syntax and try again.`;
+            state.feedbackText = `✗ <span class="wrong-answer-echo">"${escapeHtml(rawInput)}"</span> could not be parsed. Check your syntax and try again.`;
             state.feedbackClass = 'incorrect';
             render();
+            announceStatus('Could not parse your expression. Check syntax and try again.');
+            return;
+        }
+        if (checkResult.error === 'has_constant_c') {
+            state.attemptsOnCurrent += 1;
+            state.feedbackText = `✗ ${escapeHtml(checkResult.message)}`;
+            state.feedbackClass = 'incorrect';
+            render();
+            announceStatus(checkResult.message);
             return;
         }
         isCorrect = checkResult.isCorrect;
@@ -2919,9 +3271,27 @@ function handleSubmit() {
             }
         }
         
+        if (state.mode === 'ruleIdentification') {
+            if (state.attemptsOnCurrent >= 2) {
+                state.feedbackText = buildRuleIdReveal(state.problem);
+                state.feedbackClass = 'incorrect';
+                state.waitingForNext = true;
+                render();
+                announceStatus(`The rule is ${RULE_LABELS[state.problem.rule] || state.problem.rule}.`);
+            } else {
+                const nudge = buildRuleIdNudge(state.selectedRule, state.problem);
+                state.feedbackText = `✗ <span class="wrong-answer-echo">"${escapeHtml(rawInput)}"</span> is not the best choice.<div class="rule-explain-detail">${renderInlineMath(nudge)}</div>`;
+                state.feedbackClass = 'incorrect';
+                render();
+                announceStatus(`Not quite. ${nudge.replace(/\$[^$]+\$/g, '')}`);
+            }
+            return;
+        }
+        
         state.feedbackText = `✗ <span class="wrong-answer-echo">"${escapeHtml(rawInput)}"</span> is incorrect. Try again!`;
         state.feedbackClass = 'incorrect';
         render();
+        announceStatus('Incorrect. Try again.');
     }
 }
 
